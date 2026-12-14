@@ -27,7 +27,7 @@ reality_xhttp_init() {
 
 reality_xhttp_inbound() {
     jq -n --argjson port "$(proto_get reality-xhttp .port)" \
-        --arg sni "$(reality_sni)" --arg dest "$(reality_dest)" \
+        --arg sni "$(reality_sni)" --arg dest "$(reality_dest)" --argjson limit "$(reality_fallback_limit)" \
         --arg priv "$(proto_get reality-xhttp .privateKey)" \
         --arg sid "$(proto_get reality-xhttp .shortId)" \
         --arg path "$(proto_get reality-xhttp .path)" \
@@ -37,10 +37,10 @@ reality_xhttp_inbound() {
         settings: {clients: $clients, decryption: "none"},
         streamSettings: {
             network: "xhttp", security: "reality",
-            realitySettings: {
+            realitySettings: ({
                 target: $dest, xver: 0,
                 serverNames: [$sni], privateKey: $priv, shortIds: [$sid]
-            },
+            } + $limit),
             xhttpSettings: {host: $sni, path: $path, mode: "auto"}
         },
         sniffing: $sniffing

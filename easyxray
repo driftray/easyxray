@@ -36,7 +36,8 @@ easyxray ${EZ_VERSION}：简单、安全的 Xray 服务器管理工具
                                   出口：direct、block、warp-ipv4；规则用逗号分隔，例如 anthropic,example.com,geoip:cn
                                   不带前缀的名称会去 geosite 列表里查（anthropic = geosite:anthropic）
   warp setup | remove             注册或删除 WARP 出口
-  xray version | use [版本]       查看或切换 Xray 版本（不填为最新正式版）
+  warp ipv6 on | off              WARP 优先 IPv6（不通时用 IPv4）或只用 IPv4
+  xray version | use [版本] [-y]  查看或切换 Xray 版本（不填为最新正式版）。切换前列出当前和目标版本并确认，-y 不确认
   update [版本]                   更新 easyxray 到最新发布版本（或指定版本），会校验 SHA256
   geo update | auto on|off        更新 geoip/geosite 数据 / 开关每周自动更新
   mptcp on | off                  开启或关闭系统的 MPTCP（默认关闭，只有做 MPTCP 多路聚合时才需要开启）
@@ -277,7 +278,7 @@ cmd_protocol_list() {
     local p state
     for p in "${EZ_PROTOCOLS[@]}"; do
         if protocol_enabled "${p}"; then
-            state="${C_GREEN}已开启${C_RESET}  $(proto_call "${p}" transport | tr a-z A-Z) $(proto_get "${p}" .port)$(proto_note "${p}")"
+            state="${C_GREEN}已开启${C_RESET}  $(proto_transport_upper "${p}") $(proto_get "${p}" .port)$(proto_note "${p}")"
         elif ! protocol_supported "${p}"; then
             state="${C_DIM}需要域名${C_RESET}"
         else
@@ -346,7 +347,7 @@ cmd_hysteria2_set() {
         local result
         info "到就近的 Speedtest 节点测速，大约需要 20 秒..."
         result=$(hysteria2_speedtest) || die "测速失败，请用 easyxray protocol set hysteria2 bandwidth 上行 下行 手动填写"
-        hy2_apply_bandwidth ${result}
+        hy2_apply_bandwidth "${result% *}" "${result#* }"
         ;;
     "bandwidth "*) hy2_apply_bandwidth "${2:-}" "${3:-}" ;;
     *) die "用法：easyxray protocol set hysteria2 port 端口 | obfs on|off | hop on [范围，默认 ${EZ_HY2_PORT_RANGE}] | hop off | bandwidth 上行 下行|test|off" ;;
@@ -513,7 +514,15 @@ cmd_warp() {
         apply_change warp_enable_state && ok "WARP 已开启，默认分流：${EZ_WARP_DEFAULT_RULES//,/、}"
         ;;
     remove) apply_change warp_remove_state warp-ipv4 && ok "已删除 WARP 出口和相关分流规则" ;;
-    *) die "用法：easyxray warp setup | remove" ;;
+    ipv6)
+        [[ -n "$(state_get '.outbounds["warp-ipv4"].privateKey')" ]] || die "请先开启 WARP（easyxray warp setup）"
+        case "${2:-}" in
+        on) apply_change warp_ipv6_state on && ok "WARP 已改为优先 IPv6，IPv6 连不上时用 IPv4" ;;
+        off) apply_change warp_ipv6_state off && ok "WARP 已改为只用 IPv4" ;;
+        *) die "用法：easyxray warp ipv6 on|off" ;;
+        esac
+        ;;
+    *) die "用法：easyxray warp setup | remove | ipv6 on|off" ;;
     esac
 }
 
@@ -526,7 +535,14 @@ cmd_xray() {
         printf '当前：%s  最新正式版：%s\n' "$(xray_installed_version)" "$(xray_latest_version)"
         ;;
     use)
-        local version=${2:-latest} prev
+        local version=latest yes='' prev current arg
+        for arg in "${@:2}"; do
+            case "${arg}" in
+            -y | --yes) yes=1 ;;
+            -*) die "用法：easyxray xray use [版本] [-y]" ;;
+            *) version=${arg} ;;
+            esac
+        done
         require_root
         if [[ "${version}" == latest ]]; then
             version=$(xray_latest_version)
@@ -534,9 +550,16 @@ cmd_xray() {
         fi
         version_newer "${EZ_XRAY_MIN#v}" "${version#v}" &&
             die "不能换到 ${version}：低于安全版本 ${EZ_XRAY_MIN}（旧版本默认开启 MPTCP 监听，可能被远程利用 Linux 内核漏洞）"
-        if [[ "$(xray_installed_version)" == "${version}" ]]; then
+        current=$(xray_installed_version)
+        if [[ "${current}" == "${version}" ]]; then
             ok "已经是 Xray ${version}"
             return 0
+        fi
+        printf '当前版本：%s\n目标版本：%s（%s）\n更新说明：https://github.com/XTLS/Xray-core/releases/tag/%s\n' \
+            "${current}" "${version}" "$(version_newer "${version#v}" "${current#v}" && echo 升级 || echo 降级)" "${version}"
+        # 在终端里运行时确认；脚本里运行（没有终端）或加 -y 时直接切换
+        if [[ -z "${yes}" && -t 0 ]]; then
+            [[ "$(ui_ask "确认切换？（1 确认，回车取消）：")" == "1" ]] || { info "已取消"; return 0; }
         fi
         prev="${EZ_XRAY_BIN}.prev"
         cp -p "${EZ_XRAY_BIN}" "${prev}"
@@ -551,7 +574,7 @@ cmd_xray() {
             die "新版本无法使用当前配置，已换回原来的版本"
         fi
         ;;
-    *) die "用法：easyxray xray version | use [版本]" ;;
+    *) die "用法：easyxray xray version | use [版本] [-y]" ;;
     esac
 }
 
@@ -1137,7 +1160,7 @@ menu_routing() {
     fi
     ui_menu 3 "删除 WARP 规则" 4 "直连 / 屏蔽规则"
     ui_menu 5 "QUIC 屏蔽：$([[ "${quic}" == on ]] && echo 开 || echo 关)" 6 "BT 屏蔽：$([[ "${bt}" == on ]] && echo 开 || echo 关)"
-    ui_menu 0 "返回" "" ""
+    ui_menu 7 "WARP 优先 IPv6：$(warp_prefers_ipv6 && echo 开 || echo 关)" 0 "返回"
     [[ "${warp}" == off ]] && ui_row "${C_DIM}开启 WARP 时默认分流 ${EZ_WARP_DEFAULT_RULES//,/、}${C_RESET}"
     ui_row "${C_DIM}QUIC 屏蔽默认开启：网站的 HTTP/3 改走 TCP，分流更准确，Hysteria2 的 Brutal 也更有效${C_RESET}"
     ui_bottom
@@ -1163,6 +1186,10 @@ menu_routing() {
     4) menu_other_rules; return 0 ;;
     5) if [[ "${quic}" == on ]]; then (cmd_route quic allow); else (cmd_route quic block); fi ;;
     6) if [[ "${bt}" == on ]]; then (cmd_route bt allow); else (cmd_route bt block); fi ;;
+    7)
+        [[ "${warp}" == on ]] || { warn "请先开启 WARP"; ui_pause; return 0; }
+        if warp_prefers_ipv6; then (cmd_warp ipv6 off); else (cmd_warp ipv6 on); fi
+        ;;
     *) return 0 ;;
     esac
     ui_pause

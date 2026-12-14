@@ -15,7 +15,7 @@ EZ_TARGET_CANDIDATES=(
     www.siemens.com www.basf.com www.zeiss.com www.schneider-electric.com www.asml.com
     www.logitech.com www.maersk.com www.inditex.com www.eni.com www.pirelli.com
     # 美洲
-    www.3m.com www.deere.com www.honeywell.com www.corning.com www.whirlpool.com www.rbc.com
+    www.deere.com www.honeywell.com www.corning.com www.whirlpool.com www.rbc.com
     # 非洲
     www.sasol.com
 )

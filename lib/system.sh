@@ -280,6 +280,7 @@ ensure_security() {
     no_system && return 0
     local v
     migrate_sysctl_conf
+    cert_prefer_p384
     apply_fq_qdisc
     disable_mptcp
     xray_too_old || return 0
@@ -486,15 +487,53 @@ issue_cert() {
     if [[ ! -s "${live}/fullchain.pem" ]]; then
         info "申请证书（Let's Encrypt，HTTP 验证，需要 80 端口能从外网访问）..."
         certbot certonly --webroot -w "${EZ_WWW}/acme" -d "${domain}" \
-            --non-interactive --agree-tos --register-unsafely-without-email --key-type ecdsa ||
+            --non-interactive --agree-tos --register-unsafely-without-email --key-type ecdsa --elliptic-curve secp384r1 ||
             die "证书申请失败。请检查：域名 ${domain} 是否解析到本机、云安全组是否放行 TCP 80"
     fi
     install -m 640 -o root -g "${EZ_USER}" "${live}/fullchain.pem" "${EZ_TLS}/${domain}.crt"
     install -m 640 -o root -g "${EZ_USER}" "${live}/privkey.pem" "${EZ_TLS}/${domain}.key"
     install_cert_hook
+    cert_prefer_p384
 }
 
-public_ipv4() { curl -4 -fsS -m 8 https://api.ipify.org 2>/dev/null; }
+# 证书密钥用 P-384（Let's Encrypt 建议 ACME 客户端默认用 P-384，P-256 正被逐步淘汰）。
+# 已有的 P-256 证书只改续期设置，certbot 下次自动续期时换成 P-384 的新密钥；续期失败时 certbot 保留原证书
+cert_prefer_p384() {
+    no_system && return 0
+    no_domain && return 0
+    local conf
+    conf="/etc/letsencrypt/renewal/$(state_get .domain).conf"
+    [[ -f "${conf}" ]] || return 0
+    grep -q '^key_type = ecdsa' "${conf}" || return 0
+    grep -q '^elliptic_curve = secp384r1' "${conf}" && return 0
+    if grep -q '^elliptic_curve = ' "${conf}"; then
+        sed -i 's/^elliptic_curve = .*/elliptic_curve = secp384r1/' "${conf}"
+    else
+        sed -i '/^key_type = ecdsa/a elliptic_curve = secp384r1' "${conf}"
+    fi
+}
+
+# 证书密钥的曲线：P-256 / P-384 / 其他
+cert_curve() {
+    openssl x509 -noout -text -in "$(cert_file)" 2>/dev/null | sed -n 's/.*NIST CURVE: *//p' | head -1
+}
+
+# 本机公网 IPv4：依次问几个公共服务，第一个失败时换下一个。没有 IPv4 默认路由时直接返回，不用等超时
+EZ_IPV4_SOURCES=(https://api.ipify.org https://checkip.amazonaws.com https://ipv4.icanhazip.com)
+public_ipv4() {
+    local u ip
+    if command -v ip >/dev/null 2>&1 && [[ -z "$(ip -4 route show default 2>/dev/null)" ]]; then
+        return 1
+    fi
+    for u in "${EZ_IPV4_SOURCES[@]}"; do
+        ip=$(curl -4 -fsS -m 6 "${u}" 2>/dev/null | tr -d '[:space:]')
+        if [[ "${ip}" =~ ^[0-9]{1,3}(\.[0-9]{1,3}){3}$ ]]; then
+            printf '%s\n' "${ip}"
+            return 0
+        fi
+    done
+    return 1
+}
 
 # 域名是否解析到本机，不一致时只提示，不阻止安装
 check_dns() {

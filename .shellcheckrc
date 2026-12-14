@@ -1,0 +1,5 @@
+# shellcheck 配置（运行：shellcheck -x easyxray lib/*.sh protocols/*.sh tests/*.sh tools/*.sh）
+# SC2016：jq 表达式故意用单引号，里面的 $ 是 jq 变量
+# SC2015：A && B || die 用来校验参数，A 或 B 不成立时都应报错，正是想要的效果
+# SC2034：各文件的全局变量在其他被 source 的文件里使用，shellcheck 看不到
+disable=SC2016,SC2015,SC2034

@@ -22,13 +22,13 @@
 ## 特点
 
 - **修改安全**：所有修改先经过 `xray run -test` 和 `nginx -t` 校验，通过后才替换；替换后服务启动失败或端口没有监听，自动恢复到上一份配置。保留最近 5 份快照，可以随时回滚。
-- **安装与更新安全**：不运行第三方安装脚本或二进制。easyxray 自身从本仓库的 GitHub Release 下载并校验 SHA256；证书使用系统软件源中的 `certbot`；Xray 从官方 GitHub Release 下载，并用官方 `.dgst` 文件校验 SHA256；geo 数据与 Xray 官方发布包同源，校验 SHA256 并确认当前规则可用后才替换；WARP 直接调用 Cloudflare 的注册接口。
+- **安装与更新安全**：不运行第三方安装脚本或二进制。easyxray 自身从本仓库的 GitHub Release 下载并校验 SHA256；证书使用系统软件源中的 `certbot` 申请，密钥为 ECDSA P-384（以前申请的 P-256 证书在下次自动续期时换成 P-384）；Xray 从官方 GitHub Release 下载，并用官方 `.dgst` 文件校验 SHA256；geo 数据与 Xray 官方发布包同源，校验 SHA256 并确认当前规则可用后才替换；WARP 直接调用 Cloudflare 的注册接口。
 - **运行安全**：Xray 以专用的 `easyxray` 用户运行，只授予监听低端口和创建 WARP 网卡两项权限。状态文件和证书私钥只有 root 和服务用户可读。系统的 MPTCP 默认关闭，Xray 不低于安全版本 v26.10.31（见 [XTLS/Xray-core#7291](https://github.com/XTLS/Xray-core/pull/7291)）。服务器做 MPTCP 多路聚合时可以用 `ezx mptcp on` 开启；自己在 sysctl 里设置过 `net.mptcp.enabled` 的，easyxray 不修改。
 - **防主动探测**：所有 TCP 端口对外都表现为同一个 Nginx 网站，使用同一张证书，同样支持 HTTP/2。Reality 未通过认证的连接转给本机 Nginx；XHTTP-TLS 由 Nginx 处理 TLS 后转发给 Xray；VLESS-TLS-Vision 按协商结果回落到 Nginx。
 - **少暴露端口**：推荐安装只启用两个协议。除 Reality-Vision 固定使用 443 外，其他协议的端口在指定范围内随机选择。
 - **独立的密钥**：Reality 密钥、shortId、XHTTP 路径和 Hysteria2 混淆密码都在安装时随机生成，怀疑泄露时可以随时重新生成。
 - **多用户**：用户以邮箱区分，每个用户有独立的订阅地址。
-- **WARP 分流**：一键开启 WARP，默认将 `geosite:cn`、`geoip:cn` 分流到 WARP。添加规则时直接写 `anthropic`、`openai` 等名称即可，会自动在 geosite 列表中查找。geo 数据每周自动更新。
+- **WARP 分流**：一键开启 WARP，默认将 `geosite:cn`、`geoip:cn` 分流到 WARP，优先走 WARP 的 IPv6、不通时用 IPv4。添加规则时直接写 `anthropic`、`openai` 等名称即可，会自动在 geosite 列表中查找。geo 数据每周自动更新。
 - **屏蔽 BT**：默认屏蔽 BT 下载，避免 VPS 收到版权投诉。
 - **备份与迁移**：一条命令导出备份，在新服务器上恢复后沿用原来的用户和密钥，客户端不用重新导入。
 - **中文菜单**：所有操作都用数字选择，删除前需要确认。
@@ -180,7 +180,7 @@ bash install.sh --no-domain                                  # 只装 Reality-Vi
 bash install.sh --no-domain --full --target www.example.com  # 加上 Reality-XHTTP，指定伪装域名
 ```
 
-也可以在安装菜单中选择「3 无域名安装」。伪装域名需要支持 TLS 1.3 和 HTTP/2，且不在 Cloudflare 后面，可以用 `ezx target probe [域名]` 探测，`ezx target set 域名` 更换。
+也可以在安装菜单中选择「3 无域名安装」。伪装域名需要支持 TLS 1.3 和 HTTP/2，且不在 Cloudflare 后面，可以用 `ezx target probe [域名]` 探测，`ezx target set 域名` 更换。为了不让服务器被人当成伪装网站的免费中转，未通过认证的回落连接传输一定量后会限速，限速参数每台服务器各不相同。
 
 限制：只能用 Reality 协议；没有订阅地址，需要逐条导入分享链接；改用域名需要完全卸载后重新安装。
 
@@ -343,7 +343,7 @@ Hysteria2 默认使用 BBR，不用填写带宽。丢包率高的线路需要服
 │ 1  关闭 WARP           2  添加 WARP 规则
 │ 3  删除 WARP 规则      4  直连 / 屏蔽规则
 │ 5  QUIC 屏蔽：开       6  BT 屏蔽：开
-│ 0  返回
+│ 7  WARP 优先 IPv6：开  0  返回
 ```
 
 | 选项 | 说明 |
@@ -354,6 +354,7 @@ Hysteria2 默认使用 BBR，不用填写带宽。丢包率高的线路需要服
 | 4 直连 / 屏蔽规则 | 添加或删除走直连、或直接屏蔽的规则，写法相同 |
 | 5 QUIC 屏蔽 | 屏蔽 UDP 443，让浏览器改用 TCP 访问网站，默认开启 |
 | 6 BT 屏蔽 | 默认开启，屏蔽 BT 下载。只能识别未加密的 BT 流量 |
+| 7 WARP 优先 IPv6 | 开启时经 WARP 的网站优先用 IPv6 访问，IPv6 连不上或网站没有 IPv6 时用 IPv4。新开启的 WARP 默认打开；以前开启的 WARP 保持只用 IPv4，可在这里打开 |
 
 规则写法：
 
@@ -382,7 +383,7 @@ Hysteria2 默认使用 BBR，不用填写带宽。丢包率高的线路需要服
 | 选项 | 说明 |
 |---|---|
 | 1 更新 easyxray | 更新到最新发布版本，见[更新](#更新) |
-| 2 更新 Xray | 更新到 Xray 最新正式版（不包括预发布版本）。新装时也安装最新正式版 |
+| 2 更新 Xray | 列出当前版本和最新正式版（不包括预发布版本），确认后更新。新装时也安装最新正式版 |
 | 3 Xray 换到指定版本 | 输入版本号，不能低于安全版本 v26.10.31 |
 | 4 更新 geo 数据 | 从 [XTLS/Xray-rules-dat](https://github.com/XTLS/Xray-rules-dat)（与 Xray 官方发布包相同的来源）下载 geoip / geosite 数据，校验 SHA256 并确认当前规则可用后替换 |
 | 5 geo 自动更新 | 默认开启，每周日凌晨自动更新一次 |
@@ -401,7 +402,7 @@ tail -f /etc/easyxray/log/error.log /etc/easyxray/log/access.log
 
 | 选项 | 说明 |
 |---|---|
-| 1 恢复上一份配置 | 将状态文件和全部配置恢复到上一次修改之前。最多保留 5 份快照，可以连续恢复 |
+| 1 恢复上一份配置 | 将状态文件和全部配置恢复到上一次修改之前。最多保留 5 份快照，可以连续恢复。恢复后启动失败时自动换回恢复前的配置，快照保留 |
 | 2 导出备份 | 保存到 `/root/easyxray-backup-日期.tar.gz`，用于[从备份恢复](#从备份恢复) |
 
 ### 9. 卸载
@@ -444,6 +445,7 @@ ezx sub alice@example.com
 # 分流
 ezx warp setup                        # 开启 WARP
 ezx warp remove
+ezx warp ipv6 on                      # WARP 优先 IPv6，不通时用 IPv4（off 为只用 IPv4）
 ezx route list
 ezx route add warp-ipv4 anthropic,openai,example.com
 ezx route add direct example.org
@@ -466,7 +468,7 @@ ezx mptcp on                          # 开启系统的 MPTCP（默认关闭，o
 ezx update                            # 更新 easyxray 到最新发布版本
 ezx update v0.6.0                     # 更新或换回指定版本
 ezx xray version
-ezx xray use                          # 更新到 Xray 最新正式版（也可以写版本号）
+ezx xray use                          # 更新到 Xray 最新正式版（也可以写版本号），确认后切换，-y 不确认
 ezx log debug 30                      # 开启调试日志 30 分钟
 ezx log normal
 ezx log show

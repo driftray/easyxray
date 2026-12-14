@@ -1,6 +1,9 @@
 # shellcheck shell=bash
 # WARP 出口：直接调用 Cloudflare 的设备注册接口（与 1.1.1.1 App 相同），不需要 Cloudflare 账号，也不依赖第三方程序
-# Xray 使用内核 TUN（不设 noKernelTun），CPU 占用比用户态网络栈低很多
+# 两种模式（.outbounds["warp-ipv4"].preferIPv6）：
+#   优先 IPv6（新开启 WARP 的默认）：同时配 IPv4 和 IPv6 地址，Xray 先连 IPv6，不通再用 IPv4；
+#     用 Xray 的用户态网络栈（noKernelTun），不改系统路由。内核 TUN 配了 IPv6 地址会加 IPv6 策略路由，Xray 被强制结束后会残留
+#   仅 IPv4（老配置没有这个字段时）：只配 IPv4 地址，内核 TUN
 
 EZ_WARP_API=https://api.cloudflareclient.com/v0a2158/reg
 EZ_WARP_ENDPOINT=162.159.192.1:2408
@@ -30,7 +33,7 @@ warp_setup_state() {
 
     state_update '.outbounds[$tag] = {type: "warp", privateKey: $priv, peerPublicKey: $peer,
             addressV4: ($v4 + "/32"), addressV6: (if $v6 == "" then "" else $v6 + "/128" end),
-            reserved: $reserved, endpoint: $endpoint, registeredAt: $now}' \
+            reserved: $reserved, endpoint: $endpoint, preferIPv6: ($v6 != ""), registeredAt: $now}' \
         --arg tag "${tag}" --arg priv "${priv}" --arg peer "${peer}" --arg v4 "${v4}" --arg v6 "${v6}" \
         --argjson reserved "${reserved}" --arg endpoint "${EZ_WARP_ENDPOINT}" \
         --arg now "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
@@ -51,4 +54,18 @@ warp_enable_state() {
 warp_remove_state() {
     local tag=${1:-warp-ipv4}
     state_update 'del(.outbounds[$tag]) | .routing.rules |= map(select(.outbound != $tag))' --arg tag "${tag}"
+}
+
+# WARP 优先 IPv6：on 同时用 IPv4 和 IPv6 地址（用户态网络栈），off 只用 IPv4（内核 TUN）
+warp_ipv6_state() {
+    if [[ "$1" == on ]]; then
+        [[ -n "$(state_get '.outbounds["warp-ipv4"].addressV6')" ]] || die "这个 WARP 设备没有 IPv6 地址，请关闭后重新开启 WARP"
+        state_update '.outbounds["warp-ipv4"].preferIPv6 = true'
+    else
+        state_update '.outbounds["warp-ipv4"].preferIPv6 = false'
+    fi
+}
+
+warp_prefers_ipv6() {
+    [[ "$(state_get '.outbounds["warp-ipv4"].preferIPv6')" == "true" && -n "$(state_get '.outbounds["warp-ipv4"].addressV6')" ]]
 }

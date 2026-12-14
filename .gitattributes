@@ -4,3 +4,4 @@ tools/ export-ignore
 .gitignore export-ignore
 install.sh export-ignore
 docs/ export-ignore
+.shellcheckrc export-ignore

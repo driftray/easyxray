@@ -9,10 +9,10 @@ xray_test_dir() {
 
 # 保存当前生效的状态和配置，返回快照目录。
 # apply_change 在调用 ez_apply 之前已经改了状态文件，这时用 EZ_PREV_STATE 指向修改前的状态，
-# 保证快照里的状态和配置是同一时刻的，回滚后两者一致
+# 保证快照里的状态和配置是同一时刻的，回滚后两者一致。可以指定保存的目录
 snapshot_save() {
-    local dir state=${EZ_PREV_STATE:-${EZ_STATE}}
-    dir="${EZ_SNAPSHOTS}/$(date +%Y%m%d-%H%M%S)-$$"
+    local dir=${1:-} state=${EZ_PREV_STATE:-${EZ_STATE}}
+    [[ -n "${dir}" ]] || dir="${EZ_SNAPSHOTS}/$(date +%Y%m%d-%H%M%S)-$$"
     mkdir -p "${dir}"
     [[ -f "${state}" ]] && cp -p "${state}" "${dir}/state.json"
     [[ -d "${EZ_XRAY_CONF}" ]] && cp -rp "${EZ_XRAY_CONF}" "${dir}/xray"
@@ -45,13 +45,18 @@ snapshot_restore_files() {
 }
 
 # 重启 Xray 并重载 Nginx。某个端口从 Nginx 换回 Xray 监听时（例如回滚），Xray 第一次启动会因为
-# 端口还被 Nginx 占着而失败，所以在 Nginx 重载后再检查一次
+# 端口还被 Nginx 占着而失败，所以在 Nginx 重载后再检查一次。Nginx 重载失败时返回失败
 services_reload() {
+    local rc=0
     xray_restart
-    nginx_reload
-    no_system && return 0
+    nginx_reload || {
+        err "Nginx 重载失败"
+        rc=1
+    }
+    no_system && return "${rc}"
     sleep 1
     systemctl is-active --quiet easyxray || xray_restart
+    return "${rc}"
 }
 
 # 每个已启用协议的端口都在监听（TCP/UDP 分开），Xray 在运行
@@ -116,9 +121,10 @@ ez_apply() {
         return 1
     fi
 
-    services_reload
+    local reloaded=0
+    services_reload || reloaded=1
     sync_firewall
-    if ! health_check; then
+    if ((reloaded != 0)) || ! health_check; then
         err "新配置启动失败，正在恢复上一份配置..."
         snapshot_restore_files "${snapshot}"
         fix_permissions
@@ -149,16 +155,29 @@ apply_change() {
     return 1
 }
 
-# 回到上一份快照
+# 回到上一份快照。先把当前配置另存一份：恢复后启动失败时换回当前配置，快照也保留着，可以再试
 ez_rollback() {
-    local last
+    local last current rc=0
     last=$(find "${EZ_SNAPSHOTS}" -mindepth 1 -maxdepth 1 -type d 2>/dev/null | sort -r | head -1)
     [[ -n "${last}" ]] || die "没有可以恢复的快照"
+    # 不放在快照目录里，免得被当成最新的快照
+    current=$(snapshot_save "$(dirname "${EZ_SNAPSHOTS}")/rollback-current-$$")
     info "恢复到快照：$(basename "${last}")"
     snapshot_restore_files "${last}"
     fix_permissions
+    services_reload || rc=1
+    sync_firewall
+    if ((rc == 0)) && health_check; then
+        rm -rf "${last}" "${current}"
+        ok "已恢复"
+        return 0
+    fi
+    err "恢复后启动失败，正在换回恢复前的配置，快照 $(basename "${last}") 保留"
+    snapshot_restore_files "${current}"
+    rm -rf "${current}"
+    fix_permissions
     services_reload
     sync_firewall
-    rm -rf "${last}"
-    health_check && ok "已恢复"
+    health_check
+    return 1
 }

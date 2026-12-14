@@ -6,7 +6,7 @@ doc_warn() { printf '  %s注意%s   %s\n' "${C_YELLOW}" "${C_RESET}" "$*"; }
 doc_bad() { printf '  %s有问题%s %s\n' "${C_RED}" "${C_RESET}" "$*"; }
 
 ez_doctor() {
-    local v latest p port proto listener days level size need missing current fresh root result
+    local v latest p port proto listener days curve level size need missing current fresh root result
     info "服务"
     if systemctl is-active easyxray >/dev/null 2>&1; then doc_ok "Xray 运行中"; else doc_bad "Xray 没有运行（journalctl -u easyxray 查看原因）"; fi
     v=$(xray_installed_version)
@@ -97,6 +97,12 @@ ez_doctor() {
     elif [[ -s "$(cert_file)" ]]; then
         days=$((($(date -d "$(openssl x509 -enddate -noout -in "$(cert_file)" | cut -d= -f2)" +%s) - $(date +%s)) / 86400))
         if ((days > 20)); then doc_ok "证书还有 ${days} 天到期（certbot 会自动续期）"; else doc_warn "证书还有 ${days} 天到期，请检查 certbot 自动续期（systemctl list-timers | grep certbot）"; fi
+        curve=$(cert_curve)
+        if [[ "${curve}" == P-256 ]]; then
+            doc_ok "证书密钥 P-256，下次自动续期时换成 P-384"
+        elif [[ -n "${curve}" ]]; then
+            doc_ok "证书密钥 ${curve}"
+        fi
     else
         doc_bad "没有找到证书 $(cert_file)"
     fi
@@ -107,7 +113,7 @@ ez_doctor() {
 
     info "分流"
     if [[ -n "$(state_get '.outbounds["warp-ipv4"].privateKey')" ]]; then
-        doc_ok "WARP 出口已配置（内核 TUN）；规则：$(jq -r '[.routing.rules[]? | select(.outbound == "warp-ipv4") | (.domains + .ips)[]] | join(", ")' "${EZ_STATE}")"
+        doc_ok "WARP 出口已配置（$(warp_prefers_ipv6 && echo "优先 IPv6，用户态网络栈" || echo "只用 IPv4，内核 TUN")）；规则：$(jq -r '[.routing.rules[]? | select(.outbound == "warp-ipv4") | (.domains + .ips)[]] | join(", ")' "${EZ_STATE}")"
     else
         doc_ok "没有配置 WARP"
     fi

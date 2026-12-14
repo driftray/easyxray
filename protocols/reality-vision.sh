@@ -20,7 +20,7 @@ reality_vision_init() {
 
 reality_vision_inbound() {
     jq -n --argjson port "$(proto_get reality-vision .port)" \
-        --arg sni "$(reality_sni)" --arg dest "$(reality_dest)" \
+        --arg sni "$(reality_sni)" --arg dest "$(reality_dest)" --argjson limit "$(reality_fallback_limit)" \
         --arg priv "$(proto_get reality-vision .privateKey)" \
         --arg sid "$(proto_get reality-vision .shortId)" \
         --argjson clients "$(vless_clients_json xtls-rprx-vision)" \
@@ -29,10 +29,10 @@ reality_vision_inbound() {
         settings: {clients: $clients, decryption: "none"},
         streamSettings: {
             network: "tcp", security: "reality",
-            realitySettings: {
+            realitySettings: ({
                 target: $dest, xver: 0,
                 serverNames: [$sni], privateKey: $priv, shortIds: [$sid]
-            }
+            } + $limit)
         },
         sniffing: $sniffing
     }'

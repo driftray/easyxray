@@ -23,6 +23,9 @@ check() {
     fi
 }
 cfg() { jq -e "$1" "${C}"; }
+# 第一个通用订阅文件 / mihomo 订阅文件
+sub_plain() { find "${R}/etc/easyxray/subscribe" -type f ! -name '*.yaml' | sort | head -1; }
+sub_yaml() { find "${R}/etc/easyxray/subscribe" -type f -name '*.yaml' | sort | head -1; }
 xray_ok() { XRAY_LOCATION_ASSET=$(dirname "${XRAY}") "${XRAY}" run -test -confdir "${R}/etc/easyxray/xray"; }
 
 mkdir -p "${R}/etc/easyxray/tls"
@@ -45,6 +48,8 @@ check "XHTTP-TLS 的 Xray 只监听本机" cfg '.inbounds[] | select(.tag == "xh
 check "XHTTP-TLS 端口由 Nginx 监听" grep -q "listen ${xport} ssl" "${N}"
 check "XHTTP-TLS 路径用 grpc_pass 转给 Xray" grep -q "location ^~ ${xpath}/" "${N}"
 check "XHTTP-TLS 传递真实 IP 且不可伪造" bash -c "grep -q 'grpc_set_header X-Forwarded-For \$remote_addr;' ${N} && jq -e '.inbounds[] | select(.tag == \"xhttp-tls\") | .streamSettings.sockopt.trustedXForwardedFor == [\"X-Forwarded-For\"]' ${C} >/dev/null"
+check "有域名时 Reality 回落到本机站点，不限速" cfg '[.inbounds[] | .streamSettings.realitySettings? // empty | has("limitFallbackUpload")] | (length == 2 and all(. == false))'
+check "伪装域名候选里没有 Cloudflare 上的 www.3m.com" bash -c "! grep -q '3m.com' ${HERE}/lib/target.sh"
 check "TLS-Vision 支持 h2 并按 ALPN 回落" cfg '.inbounds[] | select(.tag == "vless-tls-vision") | .streamSettings.tlsSettings.alpn == ["h2", "http/1.1"] and .settings.fallbacks == [{alpn: "h2", dest: "127.0.0.1:31308"}, {dest: "127.0.0.1:31306"}]'
 check "Nginx 有 HTTP/2 回落站点" grep -q "listen 127.0.0.1:31308" "${N}"
 check "XHTTP-TLS 分享链接端口不变" bash -c "base64 -d <\$(ls ${R}/etc/easyxray/subscribe/* | grep -v yaml | head -1) 2>/dev/null | grep -q 'type=xhttp&sni' && base64 -d <\$(ls ${R}/etc/easyxray/subscribe/* | grep -v yaml | head -1) | grep -q '@test.example.com:${xport}?encryption=none&security=tls&type=xhttp'"
@@ -52,7 +57,7 @@ check "端口互不重复" cfg '[.inbounds[].port] | length == (unique | length)
 check "所有入站开启嗅探 routeOnly" cfg '[.inbounds[].sniffing.routeOnly] | all'
 check "Reality shortId 不是旧脚本的固定值" cfg '[.inbounds[] | .streamSettings.realitySettings.shortIds? // empty | .[]] | all(. != "6ba85179e30d4fc2")'
 check "新安装默认屏蔽 QUIC" cfg '[.routing.rules[] | select(.network == "udp" and .port == "443" and .outboundTag == "block")] | length == 1'
-sub_file=$(ls "${R}"/etc/easyxray/subscribe/* | grep -v yaml | head -1)
+sub_file=$(sub_plain)
 check "订阅链接不含 fp" bash -c "! base64 -d < ${sub_file} | grep -q 'fp='"
 check "订阅有 5 条链接" bash -c "[[ \$(base64 -d < ${sub_file} | wc -l) -eq 5 ]]"
 mihomo_file=${sub_file}.yaml
@@ -78,6 +83,25 @@ x route add direct "geosite:cn,Example.COM,1.2.3.0/24,geoip:cn" >/dev/null 2>&1
 check "域名规则规范为 domain:" cfg '.routing.rules[] | select(.domain) | .domain | index("domain:example.com")'
 check "有 IP 规则时 IPIfNonMatch" cfg '.routing.domainStrategy == "IPIfNonMatch"'
 check "未配置 WARP 时拒绝 warp-ipv4 规则" bash -c "! bash ${HERE}/easyxray route add warp-ipv4 geosite:anthropic"
+check "未配置 WARP 时拒绝 warp ipv6" bash -c "! bash ${HERE}/easyxray warp ipv6 on"
+# 模拟老版本开启的 WARP（没有 preferIPv6 字段），不联网注册
+SF="${R}/etc/easyxray/state.json"
+jq '.outbounds["warp-ipv4"] = {type: "warp", privateKey: "aGVsbG9oZWxsb2hlbGxvaGVsbG9oZWxsb2hlbGxvMDA=", peerPublicKey: "bmXOC+F1FxEMF9dyiK2H5/1SUtzH0JuVo51h2wPfgyo=",
+    addressV4: "172.16.0.2/32", addressV6: "2606:4700:110:8000::1/128", reserved: [1, 2, 3], endpoint: "162.159.192.1:2408"}' "${SF}" >"${SF}.tmp" && mv "${SF}.tmp" "${SF}"
+x apply >/dev/null 2>&1
+W='.outbounds[] | select(.tag == "warp-ipv4") | .settings'
+check "老配置的 WARP 只用 IPv4、内核 TUN" cfg "${W} | .address == [\"172.16.0.2/32\"] and (has(\"noKernelTun\") | not) and (has(\"domainStrategy\") | not)"
+x warp ipv6 on >/dev/null 2>&1
+check "warp ipv6 on：IPv4 和 IPv6 地址都配、用户态网络栈" cfg "${W} | .address == [\"172.16.0.2/32\", \"2606:4700:110:8000::1/128\"] and .noKernelTun == true"
+check "warp ipv6 on 后配置有效" xray_ok
+x warp ipv6 off >/dev/null 2>&1
+check "warp ipv6 off：恢复只用 IPv4、内核 TUN" cfg "${W} | .address == [\"172.16.0.2/32\"] and (has(\"noKernelTun\") | not)"
+jq '.outbounds["warp-ipv4"].addressV6 = "" | .outbounds["warp-ipv4"].preferIPv6 = true' "${SF}" >"${SF}.tmp" && mv "${SF}.tmp" "${SF}"
+check "WARP 没有 IPv6 地址时拒绝 warp ipv6 on" bash -c "! bash ${HERE}/easyxray warp ipv6 on"
+x apply >/dev/null 2>&1
+check "没有 IPv6 地址时即使 preferIPv6 也只用 IPv4" cfg "${W} | .address == [\"172.16.0.2/32\"] and (has(\"noKernelTun\") | not)"
+jq 'del(.outbounds["warp-ipv4"])' "${SF}" >"${SF}.tmp" && mv "${SF}.tmp" "${SF}"
+x apply >/dev/null 2>&1
 check "无法识别的规则被拒绝" bash -c "! bash ${HERE}/easyxray route add direct 'not a domain'"
 x route add direct "anthropic,OpenAI" >/dev/null 2>&1
 check "不带前缀的名称识别为 geosite" cfg '.routing.rules[] | select(.domain) | .domain | (index("geosite:anthropic") and index("geosite:openai"))'
@@ -94,6 +118,8 @@ check "QUIC 屏蔽已关闭" cfg '[.routing.rules[] | select(.network == "udp")]
 
 echo "协议"
 check "Reality-Vision 不能关闭" bash -c "! bash ${HERE}/easyxray protocol disable reality-vision"
+check "xray use 不认识的选项被拒绝" bash -c "! bash ${HERE}/easyxray xray use --bad"
+check "xray use 加 -y 时仍检查安全版本" bash -c "! bash ${HERE}/easyxray xray use v26.10.21 -y"
 check "不能换到低于安全版本的 Xray" bash -c "! bash ${HERE}/easyxray xray use v26.10.21 2>&1 | grep -q 已切换 && bash ${HERE}/easyxray xray use v26.10.21 2>&1 | grep -q 低于安全版本"
 x mptcp on >/dev/null
 check "mptcp on 记入状态文件" jq -e '.system.mptcpAllowed == true' "${R}/etc/easyxray/state.json"
@@ -108,10 +134,10 @@ check "重新开启后沿用原端口" cfg ".inbounds[] | select(.tag == \"vless
 echo "Hysteria2 设置"
 S="${R}/etc/easyxray/state.json"
 hy() { cfg ".inbounds[] | select(.tag == \"hysteria2\") | $1"; }
-links() { base64 -d <"$(ls "${R}"/etc/easyxray/subscribe/* | grep -v yaml | head -1)"; }
-mihomo() { cat "$(ls "${R}"/etc/easyxray/subscribe/*.yaml | head -1)"; }
+links() { base64 -d <"$(sub_plain)"; }
+mihomo() { cat "$(sub_yaml)"; }
 export R
-export -f links mihomo
+export -f links mihomo sub_plain sub_yaml
 check "新安装默认不混淆" hy '.streamSettings | has("finalmask") | not'
 check "不混淆时链接和 mihomo 配置里没有混淆参数" bash -c "! (links; mihomo) | grep -q obfs"
 x protocol set hysteria2 obfs on >/dev/null 2>&1
@@ -304,6 +330,12 @@ check "--domain 和 --no-domain 不能同时使用" bash -c "! bash ${HERE}/easy
 x install --no-domain --target www.example.com --address 192.0.2.10 >/dev/null 2>&1
 check "无域名安装只有 Reality-Vision" cfg '[.inbounds[].tag] == ["reality-vision"]'
 check "Reality 回落到伪装域名" cfg '.inbounds[0].streamSettings.realitySettings | .target == "www.example.com:443" and .serverNames == ["www.example.com"]'
+check "无域名时回落限速，参数在随机范围内且上下行相同" cfg '.inbounds[0].streamSettings.realitySettings | .limitFallbackUpload == .limitFallbackDownload and (.limitFallbackUpload | .afterBytes >= 8388608 and .afterBytes <= 25165824 and .bytesPerSec >= 524288 and .bytesPerSec <= 2097152 and (.burstBytesPerSec / .bytesPerSec) as $k | $k >= 2 and $k <= 4)'
+lim1=$(jq -c '.inbounds[0].streamSettings.realitySettings.limitFallbackUpload' "${C}")
+x apply >/dev/null 2>&1
+check "回落限速参数每次 apply 不变" bash -c "[[ \$(jq -c '.inbounds[0].streamSettings.realitySettings.limitFallbackUpload' ${C}) == '${lim1}' ]]"
+x rekey >/dev/null 2>&1
+check "重新生成密钥后回落限速参数随之更换" bash -c "[[ \$(jq -c '.inbounds[0].streamSettings.realitySettings.limitFallbackUpload' ${C}) != '${lim1}' ]]"
 check "无域名安装配置有效" xray_ok
 check "不生成 Nginx 配置" test ! -e "${R}/etc/nginx/conf.d/easyxray.conf"
 check "链接用 IP 连接、SNI 是伪装域名" bash -c "links | grep -q '@192.0.2.10:443?encryption=none&security=reality&type=tcp&sni=www.example.com&'"

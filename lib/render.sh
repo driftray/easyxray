@@ -8,17 +8,17 @@ outbounds_json() {
             {tag: "direct", protocol: "freedom", streamSettings: {sockopt: {domainStrategy: "UseIPv4v6"}}},
             {tag: "block", protocol: "blackhole"}
         ] +
-        [(.outbounds // {}) | to_entries[] | select(.value.type == "warp") | .key as $tag | .value | {
+        [(.outbounds // {}) | to_entries[] | select(.value.type == "warp") | .key as $tag | .value |
+            (.preferIPv6 == true and (.addressV6 // "") != "") as $v6 | {
             tag: $tag, protocol: "wireguard",
-            settings: {
+            settings: ({
                 secretKey: .privateKey,
-                # warp-ipv4 只配 IPv4 地址：配了 IPv6 地址时，内核 TUN 会为它添加 IPv6 策略路由，重启后还会残留
-                address: (if $tag == "warp-ipv6" then [.addressV6] else [.addressV4] end | map(select(. != null and . != ""))),
+                # 优先 IPv6：两个地址都配，Xray 先连 IPv6 再回落 IPv4；用用户态网络栈，避免内核 TUN 残留 IPv6 策略路由
+                address: (if $v6 then [.addressV4, .addressV6] else [.addressV4] end),
                 peers: [{publicKey: .peerPublicKey, allowedIPs: ["0.0.0.0/0", "::/0"], endpoint: .endpoint}],
                 reserved: .reserved,
-                mtu: 1280,
-                domainStrategy: (if $tag == "warp-ipv6" then "ForceIPv6" else "ForceIPv4" end)
-            }
+                mtu: 1280
+            } + (if $v6 then {noKernelTun: true} else {} end))
         }]
     ' "${EZ_STATE}"
 }

@@ -49,6 +49,27 @@ reality_dest() {
     if no_domain; then printf '%s:443' "$(state_get .realityTarget)"; else printf '127.0.0.1:%s' "${EZ_REALITY_TARGET_PORT}"; fi
 }
 
+# 无域名模式的回落限速：回落到第三方网站时，防止服务器被当成该网站（多在 CDN 上）的免费中转。
+# Xray 文档提醒限速本身是特征、脚本须随机化参数，所以按本机 Reality 私钥算出每台服务器固定、互不相同的数值：
+# 每个未通过验证的连接传完 8~24 MiB 后限速到 0.5~2 MiB/s，突发 2~4 倍。有域名时回落到本机站点，不限速
+reality_fallback_limit() {
+    no_domain || { printf '{}'; return 0; }
+    local h after rate burst
+    h=$(printf '%s-fallback-limit' "$(proto_get reality-vision .privateKey)" | { sha256sum 2>/dev/null || shasum -a 256; } | cut -c1-12)
+    after=$(((8 + 16#${h:0:4} % 17) * 1048576))
+    rate=$(((512 + 16#${h:4:4} % 1537) * 1024))
+    burst=$((rate * (2 + 16#${h:8:4} % 3)))
+    jq -nc --argjson a "${after}" --argjson r "${rate}" --argjson b "${burst}" \
+        '{afterBytes: $a, bytesPerSec: $r, burstBytesPerSec: $b} as $l | {limitFallbackUpload: $l, limitFallbackDownload: $l}'
+}
+
+# 协议的传输层大写（TCP / UDP）
+proto_transport_upper() {
+    local t
+    t=$(proto_call "$1" transport)
+    printf '%s' "${t^^}"
+}
+
 cert_file() { printf '%s/%s.crt' "${EZ_TLS}" "$(state_get '.domain')"; }
 key_file() { printf '%s/%s.key' "${EZ_TLS}" "$(state_get '.domain')"; }
 

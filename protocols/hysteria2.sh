@@ -149,9 +149,9 @@ hysteria2_set_bandwidth() {
 
 # 同时开 4 个连接测 8 秒，输出总速率（Mbps）：$1=下载地址，或 $1=上传地址 $2=上传的文件
 hysteria2_speed() {
-    local url=$1 file=${2:-} i
+    local url=$1 file=${2:-} _
     {
-        for i in 1 2 3 4; do
+        for _ in 1 2 3 4; do
             if [[ -n "${file}" ]]; then
                 curl -s -o /dev/null -m 8 -A "${EZ_TARGET_UA}" -X POST -T "${file}" -w '%{speed_upload}\n' "${url}" </dev/null &
             else
