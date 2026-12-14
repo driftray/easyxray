@@ -1210,7 +1210,7 @@ menu_routing() {
 
 menu_versions() {
     local v latest xlatest
-    latest=$(latest_release)
+    latest=$(latest_release "${EZ_REPO}")
     xlatest=$(xray_latest_version)
     printf '\n'
     ui_top
