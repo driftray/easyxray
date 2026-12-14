@@ -1,6 +1,6 @@
 # shellcheck shell=bash
 # VLESS + Reality + Vision：固定 TCP 443，回落到本机 Nginx 的自有域名站点（127.0.0.1:31305）；
-# 无域名模式回落到第三方网站（realityTarget）
+# 无域名模式回落到第三方网站（realityTarget）。有域名时可以关闭，关闭后 443 由 Nginx 直接监听
 
 reality_vision_title() { printf 'Reality-Vision'; }
 reality_vision_transport() { printf 'tcp'; }

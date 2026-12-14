@@ -1,5 +1,7 @@
 # shellcheck shell=bash
-# 更新 easyxray 自身：从 GitHub Release 下载固定文件名的压缩包，校验 SHA256 后替换程序文件
+# 更新 easyxray 自身：从 GitHub Release 下载固定文件名的压缩包，校验 SHA256 后切换到新程序。
+# 新程序先完整放到同级的 EZ_HOME.new，再用改名一次性换上，不会出现新旧文件混在一起的情况；
+# 上一版保留在 EZ_HOME.prev（不含 bin/，Xray 和 geo 数据一直留在 EZ_HOME/bin）
 #
 # 测试时可以设置 EZ_RELEASE_BASE 为本地目录（file:///path），代替 Release 下载地址
 
@@ -19,11 +21,23 @@ sha256_check() {
     if command -v sha256sum >/dev/null 2>&1; then sha256sum -c --status "$1"; else shasum -a 256 -c --status "$1"; fi
 }
 
-# 用 EZ_HOME 下的文件替换 EZ_HOME 下除 bin/ 以外的内容（git clone 安装留下的 .git 也一并删除）
-replace_program_files() {
-    local from=$1
-    find "${EZ_HOME}" -mindepth 1 -maxdepth 1 ! -name bin -exec rm -rf {} +
-    cp -a "${from}/." "${EZ_HOME}/"
+# 把准备好的目录换成 EZ_HOME：bin/ 移进新目录，EZ_HOME 改名为 old，新目录改名为 EZ_HOME。
+# 都是同一文件系统内的改名，正在运行的 Xray 不受影响。用法：program_swap 新目录 旧程序改名为
+program_swap() {
+    local new=$1 old=$2
+    rm -rf "${old}"
+    if [[ -d "${EZ_HOME}/bin" ]]; then
+        mv "${EZ_HOME}/bin" "${new}/bin" || return 1
+    fi
+    if ! mv "${EZ_HOME}" "${old}"; then
+        [[ -d "${new}/bin" ]] && mv "${new}/bin" "${EZ_HOME}/bin"
+        return 1
+    fi
+    if ! mv "${new}" "${EZ_HOME}"; then
+        mv "${old}" "${EZ_HOME}"
+        [[ -d "${new}/bin" ]] && mv "${new}/bin" "${EZ_HOME}/bin"
+        return 1
+    fi
 }
 
 # 更新到最新版本，或指定版本：ez_update [版本]
@@ -43,7 +57,7 @@ ez_update() {
             return 0
         fi
     fi
-    # EZ_HOME 判断错时 replace_program_files 会删错目录，先确认它确实是 easyxray 程序目录
+    # EZ_HOME 判断错时会把别的目录改名，先确认它确实是 easyxray 程序目录
     [[ "${EZ_HOME}" != "/" && -f "${EZ_HOME}/easyxray" && -f "${EZ_HOME}/lib/common.sh" ]] ||
         die "程序目录不正确：${EZ_HOME}"
 
@@ -59,23 +73,25 @@ ez_update() {
         rm -rf "${tmp}"
         die "SHA256 校验失败，没有做任何修改"
     fi
-    mkdir "${tmp}/new" "${tmp}/old"
+    mkdir "${tmp}/new"
     if ! tar -xzf "${tmp}/easyxray.tar.gz" -C "${tmp}/new" --no-same-owner ||
         ! bash "${tmp}/new/easyxray" help >/dev/null 2>&1; then
         rm -rf "${tmp}"
         die "压缩包内容不正确，没有做任何修改"
     fi
 
-    # 先备份旧程序；新程序生成的配置无法通过校验时换回旧程序
-    cp -a "${EZ_HOME}/." "${tmp}/old/"
-    rm -rf "${tmp}/old/bin"
-    replace_program_files "${tmp}/new"
+    # 新程序先复制到 EZ_HOME 旁边（同一文件系统），再改名换上；新程序生成的配置无法通过校验时换回旧程序
+    ez_lock
+    rm -rf "${EZ_HOME}.new"
+    if ! cp -a "${tmp}/new" "${EZ_HOME}.new" || ! program_swap "${EZ_HOME}.new" "${EZ_HOME}.prev"; then
+        rm -rf "${tmp}" "${EZ_HOME}.new"
+        die "替换程序文件失败，没有做任何修改"
+    fi
+    rm -rf "${tmp}"
     if state_exists && ! "${EZ_HOME}/easyxray" apply; then
-        replace_program_files "${tmp}/old"
-        rm -rf "${tmp}"
+        program_swap "${EZ_HOME}.prev" "${EZ_HOME}.failed" && rm -rf "${EZ_HOME}.failed"
         "${EZ_HOME}/easyxray" apply >/dev/null 2>&1
         die "新版本生成的配置没有通过校验，已换回 ${EZ_VERSION}"
     fi
-    rm -rf "${tmp}"
-    ok "已更新到 easyxray ${version}"
+    ok "已更新到 easyxray ${version}（上一版保留在 ${EZ_HOME}.prev）"
 }

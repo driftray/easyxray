@@ -27,6 +27,7 @@ geo_fetch() {
 
 geo_update() {
     local dir tmp f changed=0 out
+    ez_lock
     dir=$(geo_dir)
     tmp=$(mktemp -d)
     info "下载 geo 数据（XTLS/Xray-rules-dat）..."

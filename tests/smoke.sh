@@ -117,7 +117,6 @@ check "删掉 IP 规则后回到 AsIs" cfg '.routing.domainStrategy == "AsIs"'
 check "QUIC 屏蔽已关闭" cfg '[.routing.rules[] | select(.network == "udp")] | length == 0'
 
 echo "协议"
-check "Reality-Vision 不能关闭" bash -c "! bash ${HERE}/easyxray protocol disable reality-vision"
 check "xray use 不认识的选项被拒绝" bash -c "! bash ${HERE}/easyxray xray use --bad"
 check "xray use 加 -y 时仍检查安全版本" bash -c "! bash ${HERE}/easyxray xray use v26.10.21 -y"
 check "不能换到低于安全版本的 Xray" bash -c "! bash ${HERE}/easyxray xray use v26.10.21 2>&1 | grep -q 已切换 && bash ${HERE}/easyxray xray use v26.10.21 2>&1 | grep -q 低于安全版本"
@@ -204,6 +203,19 @@ x rollback >/dev/null 2>&1
 check "rollback 恢复到关闭 Hysteria2 之前" cfg '[.inbounds[].tag] | index("hysteria2")'
 check "rollback 后状态文件和配置一致" jq -e '.protocols.hysteria2.enabled == true' "${R}/etc/easyxray/state.json"
 
+echo "关闭 Reality-Vision"
+rv_key=$(jq -r '.protocols["reality-vision"].privateKey' "${R}/etc/easyxray/state.json")
+check "Nginx 平时不监听 443" bash -c "! grep -q 'listen 443 ' ${N}"
+x protocol disable reality-vision >/dev/null 2>&1
+check "有域名时可以关闭 Reality-Vision" cfg '[.inbounds[].tag] | index("reality-vision") | not'
+check "关闭后 Nginx 在 443 提供伪装站和订阅" bash -c "grep -q 'listen 443 ssl' ${N} && [[ \$(grep -c '(?<token>' ${N}) -eq 2 ]]"
+check "关闭后 Reality-XHTTP 仍回落到本机站点" cfg '.inbounds[] | select(.tag == "reality-xhttp") | .streamSettings.realitySettings.target == "127.0.0.1:31305"'
+check "关闭后配置有效" xray_ok
+check "订阅里没有 Reality-Vision 节点" bash -c "! links | grep -q 'flow=xtls-rprx-vision&' || ! links | grep -q 'security=reality&type=tcp'"
+x protocol enable reality-vision >/dev/null 2>&1
+check "重新开启后回到 443，密钥不变，Nginx 不再监听 443" bash -c "jq -e --arg k '${rv_key}' '.protocols[\"reality-vision\"] | .enabled == true and .port == 443 and .privateKey == \$k' ${R}/etc/easyxray/state.json >/dev/null && ! grep -q 'listen 443 ' ${N}"
+check "重新开启后配置有效" xray_ok
+
 echo "更新"
 # 在程序目录的副本上测试，用本地目录代替 Release 下载地址；发布包里的版本号改成 9.9.9 以便确认已替换
 P="${R}/prog" REL="${R}/rel"
@@ -224,6 +236,30 @@ check "更新后是新版本" grep -q '^EZ_VERSION=9.9.9' "${P}/lib/common.sh"
 check "更新保留 bin/ 里的 Xray" test -f "${P}/bin/marker"
 check "更新删除 git clone 留下的 .git" test ! -e "${P}/.git"
 check "更新后配置仍然有效" xray_ok
+check "上一版整体保留在 .prev（不含 bin/），没有留下临时目录" bash -c "cmp -s ${HERE}/lib/common.sh ${R}/prog.prev/lib/common.sh && test ! -e ${R}/prog.prev/bin && test ! -e ${R}/prog.new && test ! -e ${R}/prog.failed"
+# 新版本生成的配置通不过校验时换回原来的程序
+mkdir -p "${REL}/bad" && (cd "${REL}/src" && tar -cf - .) | tar -xf - -C "${REL}/bad"
+perl -pi -e 's/^EZ_VERSION=.*/EZ_VERSION=9.9.10/' "${REL}/bad/lib/common.sh"
+printf '\noutbounds_json() { printf "[{\\"protocol\\": \\"no-such-protocol\\"}]"; }\n' >>"${REL}/bad/lib/render.sh"
+(cd "${REL}/bad" && tar -czf ../easyxray.tar.gz .) && (cd "${REL}" && shasum -a 256 easyxray.tar.gz >easyxray.tar.gz.sha256)
+check "新版本配置校验失败时更新失败" bash -c "! EZ_HOME=${P} EZ_RELEASE_BASE=file://${REL} bash ${P}/easyxray update 9.9.10"
+check "失败后换回原来的程序，bin/ 还在，不留临时目录" bash -c "grep -q '^EZ_VERSION=9.9.9' ${P}/lib/common.sh && test -f ${P}/bin/marker && test ! -e ${R}/prog.failed && test ! -e ${R}/prog.new"
+check "换回后配置仍然有效" xray_ok
+
+echo "写锁"
+if command -v flock >/dev/null 2>&1; then
+    mkdir -p "${R}/run/lock"
+    flock "${R}/run/lock/easyxray.lock" sleep 5 &
+    sleep 1
+    check "另一个操作持有锁时等待，超时后不修改" bash -c "! EZ_LOCK_WAIT=1 bash ${HERE}/easyxray route add direct locked.example.net 2>/dev/null && ! grep -q locked.example.net ${R}/etc/easyxray/state.json"
+    wait
+    check "锁释放后可以修改" bash -c "bash ${HERE}/easyxray route add direct locked.example.net >/dev/null 2>&1 && grep -q locked.example.net ${R}/etc/easyxray/state.json"
+    x route del direct locked.example.net >/dev/null 2>&1
+    check "持锁的操作里再调用 apply 不会卡住" bash -c "timeout 60 bash ${HERE}/easyxray route add direct nested.example.net >/dev/null 2>&1"
+    x route del direct nested.example.net >/dev/null 2>&1
+else
+    echo "  跳过：没有 flock 命令"
+fi
 
 echo "BT 屏蔽"
 check "默认开启 BT 屏蔽，规则在最前面" cfg '.routing.rules[0] == {type: "field", protocol: ["bittorrent"], outboundTag: "block"}'
@@ -329,6 +365,7 @@ echo y | x uninstall --purge >/dev/null 2>&1
 check "--domain 和 --no-domain 不能同时使用" bash -c "! bash ${HERE}/easyxray install --no-domain --domain test.example.com --target www.example.com --address 192.0.2.10"
 x install --no-domain --target www.example.com --address 192.0.2.10 >/dev/null 2>&1
 check "无域名安装只有 Reality-Vision" cfg '[.inbounds[].tag] == ["reality-vision"]'
+check "无域名模式不能关闭 Reality-Vision" bash -c "! bash ${HERE}/easyxray protocol disable reality-vision"
 check "Reality 回落到伪装域名" cfg '.inbounds[0].streamSettings.realitySettings | .target == "www.example.com:443" and .serverNames == ["www.example.com"]'
 check "无域名时回落限速，参数在随机范围内且上下行相同" cfg '.inbounds[0].streamSettings.realitySettings | .limitFallbackUpload == .limitFallbackDownload and (.limitFallbackUpload | .afterBytes >= 8388608 and .afterBytes <= 25165824 and .bytesPerSec >= 524288 and .bytesPerSec <= 2097152 and (.burstBytesPerSec / .bytesPerSec) as $k | $k >= 2 and $k <= 4)'
 lim1=$(jq -c '.inbounds[0].streamSettings.realitySettings.limitFallbackUpload' "${C}")

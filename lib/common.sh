@@ -21,7 +21,7 @@ EZ_NGINX_CONF=${EZ_ROOT}/etc/nginx/conf.d/easyxray.conf
 EZ_USER=easyxray
 
 # easyxray 自身的版本
-EZ_VERSION=0.7.7
+EZ_VERSION=0.7.8
 # 发布地址：更新时从这个仓库的 GitHub Release 下载
 EZ_REPO=driftray/easyxray
 
@@ -59,6 +59,22 @@ no_system() { [[ "${EZ_NO_SYSTEM:-}" == "1" ]]; }
 require_root() {
     no_system && return 0
     [[ "$(id -u)" == "0" ]] || die "请用 root 运行：sudo ezx ${EZ_CMD:-}（或先 sudo -i 切换到 root）"
+}
+
+# 写锁：同一时间只允许一个修改配置的操作（命令行、菜单、geo 定时更新）。
+# 拿到锁后导出 EZ_LOCKED，同一操作里再调用的函数和子进程（例如更新后运行的 apply）不再重复加锁。
+# 锁随进程（或菜单里的子 shell）结束自动释放。没有 flock 命令时（例如在 macOS 上测试）不加锁
+EZ_LOCK_FILE=${EZ_LOCK_FILE:-${EZ_ROOT}/run/lock/easyxray.lock}
+ez_lock() {
+    [[ -n "${EZ_LOCKED:-}" ]] && return 0
+    command -v flock >/dev/null 2>&1 || return 0
+    mkdir -p "$(dirname "${EZ_LOCK_FILE}")"
+    exec 9>>"${EZ_LOCK_FILE}" || die "无法打开锁文件 ${EZ_LOCK_FILE}"
+    if ! flock -n 9; then
+        warn "另一个 easyxray 操作正在进行，等待它完成..."
+        flock -w "${EZ_LOCK_WAIT:-300}" 9 || die "等待超时，另一个 easyxray 操作还没完成，请稍后再试"
+    fi
+    export EZ_LOCKED=1
 }
 
 require_cmd() {
@@ -105,6 +121,7 @@ state_update() {
     local filter=$1
     shift
     local tmp
+    ez_lock
     tmp=$(mktemp "${EZ_STATE}.XXXXXX")
     if jq "$@" "${filter}" "${EZ_STATE}" >"${tmp}" && [[ -s "${tmp}" ]]; then
         chmod 600 "${tmp}"

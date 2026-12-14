@@ -87,6 +87,7 @@ link_commands() {
 
 cmd_install() {
     local domain='' full='' protocols='' range='' email='' restore='' nodomain='' target='' address='' hy2_port='' hy2_hop='' hy2_bw='' xray_version p
+    ez_lock
     while (($#)); do
         case "$1" in
         --domain) domain=$2; shift ;;
@@ -151,7 +152,9 @@ cmd_install() {
     elif [[ -z "${protocols}" ]]; then
         protocols=$(IFS=,; echo "${EZ_PROTOCOLS_RECOMMENDED[*]}")
     fi
-    [[ ",${protocols}," == *",reality-vision,"* ]] || die "Reality-Vision 必须安装（订阅和回落站点都依赖它）"
+    if [[ -n "${nodomain}" ]]; then
+        [[ ",${protocols}," == *",reality-vision,"* ]] || die "无域名模式必须安装 Reality-Vision"
+    fi
     IFS=, read -ra plist <<<"${protocols}"
     for p in "${plist[@]}"; do
         valid_protocol "${p}"
@@ -314,8 +317,12 @@ cmd_protocol() {
         ;;
     disable)
         valid_protocol "${p}"
-        [[ "${p}" == "reality-vision" ]] && die "Reality-Vision 不能关闭（订阅和回落站点都依赖它）"
-        apply_change proto_set "${p}" '{enabled: false}' && ok "已关闭 $(proto_call "${p}" title)"
+        [[ "${p}" == "reality-vision" ]] && no_domain && die "无域名模式不能关闭 Reality-Vision"
+        protocol_enabled "${p}" || die "$(proto_call "${p}" title) 没有开启"
+        [[ "$(enabled_protocols | grep -c .)" -gt 1 ]] || die "至少要保留一个协议"
+        apply_change proto_set "${p}" '{enabled: false}' || return 1
+        ok "已关闭 $(proto_call "${p}" title)"
+        [[ "${p}" == "reality-vision" ]] && ok "订阅和伪装站改由 Nginx 在 TCP 443 提供，订阅地址不变"
         ;;
     set)
         [[ "${p}" == hysteria2 ]] || die "用法：easyxray protocol set hysteria2 obfs on|off | hop on [范围] | off"
@@ -561,6 +568,7 @@ cmd_xray() {
         if [[ -z "${yes}" && -t 0 ]]; then
             [[ "$(ui_ask "确认切换？（1 确认，回车取消）：")" == "1" ]] || { info "已取消"; return 0; }
         fi
+        ez_lock
         prev="${EZ_XRAY_BIN}.prev"
         cp -p "${EZ_XRAY_BIN}" "${prev}"
         # 下载或校验失败时 Xray 没有被替换，删除备份即可
@@ -695,6 +703,7 @@ cmd_uninstall() {
         read -r -p "确认完全卸载 easyxray？所有节点会停止工作，用户、密钥和证书会删除且无法恢复 [y/N] " answer
     fi
     [[ "${answer}" == "y" || "${answer}" == "Y" ]] || die "已取消"
+    ez_lock
     state_exists && domain=$(state_get .domain)
     remove_system_files
 
@@ -717,7 +726,7 @@ cmd_uninstall() {
     rm -rf "${EZ_ETC}"
     # 程序目录：确认是 easyxray 的目录再删；测试模式下 EZ_HOME 是源码目录，不删
     if ! no_system && [[ "${EZ_HOME}" != "/" && -f "${EZ_HOME}/easyxray" && -f "${EZ_HOME}/lib/common.sh" ]]; then
-        rm -rf "${EZ_HOME}"
+        rm -rf "${EZ_HOME}" "${EZ_HOME}.prev" "${EZ_HOME}.new" "${EZ_HOME}.failed"
     fi
     ok "已完全卸载。系统软件包（Nginx、certbot 等）和 BBR 设置保留，MPTCP 已恢复为系统默认"
 }
@@ -991,7 +1000,11 @@ menu_protocols() {
     fi
     ui_row "${C_CYAN}0${C_RESET}  返回"
     ui_rule
-    ui_row "${C_DIM}选择 1-5 切换开启/关闭；Reality-Vision 不能关闭；Hysteria2 开启后可以设置混淆、端口跳跃和带宽${C_RESET}"
+    if no_domain; then
+        ui_row "${C_DIM}选择 1-5 切换开启/关闭；无域名模式 Reality-Vision 不能关闭；Hysteria2 开启后可以设置混淆、端口跳跃和带宽${C_RESET}"
+    else
+        ui_row "${C_DIM}选择 1-5 切换开启/关闭；Hysteria2 开启后可以设置混淆、端口跳跃和带宽${C_RESET}"
+    fi
     ui_row "${C_DIM}怀疑分享链接泄露时可以重新生成密钥，客户端更新订阅即可${C_RESET}"
     ui_bottom
     idx=$(pick_one "请选择：" "${count}") || return 0

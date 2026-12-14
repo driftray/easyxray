@@ -82,11 +82,16 @@ health_check() {
             return 1
         }
     done < <(enabled_protocols)
+    if ! no_domain && ! protocol_enabled reality-vision && ! port_in_use 443 tcp; then
+        err "Nginx 没有在监听 TCP 443（订阅和伪装站）"
+        return 1
+    fi
     return 0
 }
 
 ez_apply() {
     local tmp out snapshot
+    ez_lock
     tmp=$(mktemp -d)
     mkdir -p "${tmp}/xray" "${tmp}/subscribe" "${EZ_LOG}" "${EZ_SNAPSHOTS}"
 
@@ -139,6 +144,7 @@ ez_apply() {
 # 修改状态并 apply；失败时状态文件也恢复。用法：apply_change 函数名 [参数...]
 apply_change() {
     local backup
+    ez_lock
     backup=$(mktemp "${EZ_STATE}.bak.XXXXXX")
     cp -p "${EZ_STATE}" "${backup}"
     # 通过本机代理连 SSH 时，Xray 重启可能断开连接：断线或按 Ctrl-C 都不中断，做完校验和回滚
@@ -158,6 +164,7 @@ apply_change() {
 # 回到上一份快照。先把当前配置另存一份：恢复后启动失败时换回当前配置，快照也保留着，可以再试
 ez_rollback() {
     local last current rc=0
+    ez_lock
     last=$(find "${EZ_SNAPSHOTS}" -mindepth 1 -maxdepth 1 -type d 2>/dev/null | sort -r | head -1)
     [[ -n "${last}" ]] || die "没有可以恢复的快照"
     # 不放在快照目录里，免得被当成最新的快照

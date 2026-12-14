@@ -1,0 +1,35 @@
+# 每次推送和 PR：语法检查、shellcheck、冒烟测试（用官方最新 Xray，校验 SHA256）
+name: CI
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 语法检查
+        run: bash -n easyxray install.sh lib/*.sh protocols/*.sh tests/*.sh tools/*.sh
+
+      - name: shellcheck
+        run: shellcheck -x easyxray install.sh lib/*.sh protocols/*.sh tests/*.sh tools/*.sh
+
+      - name: 下载 Xray
+        run: |
+          url=https://github.com/XTLS/Xray-core/releases/latest/download/Xray-linux-64.zip
+          curl -fsSL --retry 3 -o /tmp/xray.zip "${url}"
+          curl -fsSL --retry 3 -o /tmp/xray.zip.dgst "${url}.dgst"
+          expected=$(grep -iE '^SHA2?-?256' /tmp/xray.zip.dgst | head -1 | awk -F'= *' '{print tolower($2)}')
+          actual=$(sha256sum /tmp/xray.zip | awk '{print $1}')
+          [[ -n "${expected}" && "${expected}" == "${actual}" ]]
+          mkdir -p /tmp/xray && unzip -q /tmp/xray.zip xray geoip.dat geosite.dat -d /tmp/xray
+          /tmp/xray/xray version | head -1
+
+      - name: 冒烟测试
+        run: XRAY=/tmp/xray/xray bash tests/smoke.sh

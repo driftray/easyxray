@@ -1,6 +1,7 @@
 # shellcheck shell=bash
 # Nginx：80 端口（证书验证 + 跳转 HTTPS）、Reality 回落站点（127.0.0.1:31305，TLS）、Vision 回落站点（127.0.0.1:31306 HTTP/1.1，31308 HTTP/2）
-# 订阅文件也由 Reality 回落站点提供：https://域名/s/<用户令牌>，mihomo 配置在 https://域名/s/<用户令牌>/mihomo
+# 订阅文件也由 Reality 回落站点提供：https://域名/s/<用户令牌>，mihomo 配置在 https://域名/s/<用户令牌>/mihomo。
+# 关闭 Reality-Vision 后，Nginx 直接在 443 提供同样的站点和订阅，订阅地址不变
 
 # nginx 1.25.1 起用 "http2 on;"，更早的版本写在 listen 里
 nginx_http2_new_syntax() {
@@ -42,6 +43,23 @@ EOF
 EOF
 }
 
+# 订阅文件的 location。正则里有 {32}，必须加引号，否则 Nginx 会把花括号当成配置块
+nginx_sub_locations() {
+    cat <<EOF
+    location ~ "^/s/(?<token>[0-9a-f]{32})\$" {
+        default_type 'text/plain; charset=utf-8';
+        add_header Cache-Control "no-store" always;
+        alias ${EZ_SUB}/\$token;
+    }
+    location ~ "^/s/(?<mihomo_token>[0-9a-f]{32})/mihomo\$" {
+        default_type 'text/plain; charset=utf-8';
+        add_header Cache-Control "no-store" always;
+        add_header Content-Disposition 'attachment; filename="easyxray.yaml"' always;
+        alias ${EZ_SUB}/\$mihomo_token.yaml;
+    }
+EOF
+}
+
 render_nginx_conf() {
     local domain cert key p
     domain=$(state_get .domain)
@@ -65,20 +83,9 @@ EOF
     # 证书还没申请下来时只提供 80 端口
     [[ -s "${cert}" && -s "${key}" ]] || return 0
 
-    # Reality 回落站点，同时提供订阅。正则里有 {32}，必须加引号，否则 Nginx 会把花括号当成配置块
-    nginx_tls_server "127.0.0.1:${EZ_REALITY_TARGET_PORT}" <<EOF
-    location ~ "^/s/(?<token>[0-9a-f]{32})\$" {
-        default_type 'text/plain; charset=utf-8';
-        add_header Cache-Control "no-store" always;
-        alias ${EZ_SUB}/\$token;
-    }
-    location ~ "^/s/(?<mihomo_token>[0-9a-f]{32})/mihomo\$" {
-        default_type 'text/plain; charset=utf-8';
-        add_header Cache-Control "no-store" always;
-        add_header Content-Disposition 'attachment; filename="easyxray.yaml"' always;
-        alias ${EZ_SUB}/\$mihomo_token.yaml;
-    }
-EOF
+    # Reality 回落站点，同时提供订阅；Reality-Vision 关闭时由 Nginx 直接在 443 提供
+    nginx_sub_locations | nginx_tls_server "127.0.0.1:${EZ_REALITY_TARGET_PORT}"
+    protocol_enabled reality-vision || nginx_sub_locations | nginx_tls_server 443
     cat <<EOF
 
 server {

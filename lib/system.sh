@@ -64,6 +64,7 @@ install_xray() {
     [[ "${version}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || die "版本号格式不正确：${version}（例如 v26.10.31）"
     [[ "$(xray_installed_version)" == "${version}" ]] && return 0
     no_system && die "测试模式下请用 EZ_XRAY_BIN 指定 xray"
+    ez_lock
     arch=$(xray_arch)
     tmp=$(mktemp -d)
     url="https://github.com/XTLS/Xray-core/releases/download/${version}/Xray-linux-${arch}.zip"
@@ -313,7 +314,11 @@ EOF
 
 # 输出需要放行的端口：每行 "端口/协议"。80 端口用于申请证书，无域名模式不需要
 required_ports() {
-    no_domain || printf '80/tcp\n'
+    if ! no_domain; then
+        printf '80/tcp\n'
+        # Reality-Vision 关闭时由 Nginx 在 443 提供站点和订阅
+        protocol_enabled reality-vision || printf '443/tcp\n'
+    fi
     local p
     while read -r p; do
         [[ -z "${p}" ]] && continue

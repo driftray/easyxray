@@ -5,3 +5,4 @@ tools/ export-ignore
 install.sh export-ignore
 docs/ export-ignore
 .shellcheckrc export-ignore
+.github/ export-ignore
