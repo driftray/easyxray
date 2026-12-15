@@ -63,15 +63,30 @@ const servers = {
 };
 const down = new Set();
 let fetches = 0;
-globalThis.fetch = async (url) => {
+const sent = []; // 发出的 Telegram 消息
+let telegramDown = false;
+globalThis.fetch = async (url, opts) => {
   fetches++;
   const u = String(url);
+  if (u.startsWith('https://api.telegram.org/bot')) {
+    if (telegramDown) throw new Error('connect failed ' + u);
+    if (u.endsWith('/getUpdates')) return Response.json({ ok: true, result: [{ message: { chat: { id: 42, first_name: '小', last_name: '明' } } }] });
+    sent.push(JSON.parse(opts.body));
+    return Response.json({ ok: true, result: {} });
+  }
   if (down.has(u)) throw new Error('connect failed');
   if (!servers[u]) return new Response('nope', { status: 404 });
   return new Response(JSON.stringify(servers[u]), { headers: { 'Content-Type': 'application/json' } });
 };
 
-const env = { EZX: new MemKV(), ADMIN_PASSWORD: 'test-password' };
+const closedTcp = new Set(); // 连不上的「主机:端口」
+const tcpTried = [];
+const TEST_CONNECT = ({ hostname, port }) => {
+  tcpTried.push(hostname + ':' + port);
+  const opened = closedTcp.has(hostname + ':' + port) ? Promise.reject(new Error('refused')) : Promise.resolve({});
+  return { opened, closed: Promise.resolve(), close: async () => {} };
+};
+const env = { EZX: new MemKV(), ADMIN_PASSWORD: 'test-password', TEST_CONNECT };
 const ctx = { waitUntil() {} };
 const ORIGIN = 'https://sub.example.com';
 const auth = 'Basic ' + btoa('admin:test-password');
@@ -167,6 +182,62 @@ check('删除服务器后订阅里没有它，只选它的订阅变成没有服�
 check('没有节点时返回 503（客户端保留原有节点）', (await req('/s/' + st.subs[2].token)).status === 503);
 const preview = await (await req('/admin/api/preview?id=' + me.id, { headers: { Authorization: auth } })).json();
 check('预览列出节点名', preview.nodes.length === st.status[ja.id].nodes && preview.nodes[0].name.startsWith('日本_'));
+
+console.log('掉线通知');
+const cron = () => worker.scheduled({}, env, ctx);
+check('没有机器人令牌时不能开启', (await post('notify-save', { enabled: true, chatId: '42' })).status === 400);
+env.TELEGRAM_BOT_TOKEN = '1:secret';
+check('Chat ID 格式不对时拒绝', (await post('notify-save', { enabled: true, chatId: 'abc' })).status === 400);
+check('能查到给机器人发过消息的人', (await (await post('notify-chats', {})).json()).chats[0].name === '小 明');
+await post('server-add', { name: '美国', url: ub });
+await post('server-refresh', {});
+check('保存通知设置', (await post('notify-save', { enabled: true, chatId: '42' })).status === 200);
+st = await getState();
+const usId = st.servers[1].id;
+check('状态里不返回机器人令牌', st.notify.enabled && st.notify.tokenSet && !JSON.stringify(st).includes('secret'));
+check('测试通知', (await post('notify-test', {})).status === 200 && sent.length === 1 && sent[0].chat_id === '42');
+sent.length = 0;
+tcpTried.length = 0;
+const puts = env.EZX.puts;
+await cron();
+await cron();
+check('一切正常时不通知、不写 KV', sent.length === 0 && env.EZX.puts === puts);
+check('检查 TCP 端口，不检查 Hysteria2', tcpTried.includes('b.example.com:8001') && !tcpTried.includes('b.example.com:16390'));
+down.add(ub);
+const now = await (await post('check', {})).json();
+check('立即检查能报告问题，不改变状态', now.results[0].problems.length === 0 && now.results[1].problems.length === 1 && env.EZX.puts === puts);
+await cron();
+check('第一次失败不通知', sent.length === 0);
+await cron();
+check('连续两次失败发一条通知', sent.length === 1 && sent[0].text.startsWith('🔴 美国') && sent[0].text.includes('connect failed'));
+check('管理页能看到问题', (await getState()).monitor[usId].alerted);
+const puts2 = env.EZX.puts;
+await cron();
+await cron();
+check('持续故障不重复通知、不写 KV', sent.length === 1 && env.EZX.puts === puts2);
+down.delete(ub);
+await cron();
+check('恢复后发一条通知并清除状态', sent.length === 2 && sent[1].text.startsWith('🟢 美国') && !(await getState()).monitor[usId]);
+closedTcp.add('b.example.com:8001');
+await cron();
+closedTcp.clear();
+await cron();
+check('只失败一次就恢复时不通知', sent.length === 2 && !(await getState()).monitor[usId]);
+closedTcp.add('b.example.com:8001');
+telegramDown = true;
+const log = console.error;
+const errors = [];
+console.error = (m) => errors.push(m);
+await cron();
+await cron();
+console.error = log;
+check('发送失败的日志不含机器人令牌', errors.length === 1 && !errors[0].includes('secret'));
+telegramDown = false;
+await cron();
+check('Telegram 恢复后补发端口通知', sent.length === 3 && sent[2].text.includes('端口连不上：8001'));
+await post('server-del', { id: usId });
+await cron();
+check('删除服务器后清除它的状态', !(await getState()).monitor[usId] && sent.length === 3);
 
 console.log('\n通过 ' + pass + '，失败 ' + fail);
 process.exit(fail === 0 ? 0 : 1);

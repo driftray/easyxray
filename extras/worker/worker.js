@@ -5,7 +5,8 @@
 // 管理网页在 /admin，用 HTTP Basic 认证（密码是 Worker 的加密变量 ADMIN_PASSWORD），建议再用 Cloudflare Access 保护。
 //
 // 需要的绑定：KV 命名空间，变量名 EZX（保存配置和各服务器最近一次拉到的节点）；加密变量 ADMIN_PASSWORD。
-// 可选：Cron 触发器（例如每 30 分钟）提前刷新节点。部署方法见同目录的 README.md。
+// 可选：Cron 触发器（每 5 分钟）检查服务器、刷新节点；加密变量 TELEGRAM_BOT_TOKEN 用来发掉线通知。
+// 部署方法见同目录的 README.md。
 
 const PROTOCOLS = [
   ['reality-vision', 'Reality-Vision'],
@@ -18,6 +19,9 @@ const PROTOCOL_IDS = PROTOCOLS.map((p) => p[0]);
 const FRESH_MS = 30 * 60 * 1000; // 节点缓存 30 分钟内直接用
 const RETRY_MS = 5 * 60 * 1000; // 拉取失败后 5 分钟内不再重试，先用上次的节点
 const FETCH_TIMEOUT_MS = 10 * 1000;
+const CONNECT_TIMEOUT_MS = 8 * 1000;
+const CRON_REFRESH_MS = 29 * 60 * 1000; // 定时任务每次都检查服务器，但节点缓存约 30 分钟才写一次，节省 KV 写入次数
+const ALERT_AFTER = 2; // 连续几次检查失败才通知
 const TEST_URL = 'https://www.gstatic.com/generate_204';
 
 export default {
@@ -29,8 +33,7 @@ export default {
     }
   },
   async scheduled(event, env, ctx) {
-    const cfg = await loadConfig(env);
-    ctx.waitUntil(Promise.all(cfg.servers.map((s) => getNodes(env, s, true))));
+    await monitor(env);
   },
 };
 
@@ -87,7 +90,7 @@ async function sameSecret(a, b) {
 
 async function loadConfig(env) {
   const cfg = (await env.EZX.get('config', 'json')) || {};
-  return { servers: Array.isArray(cfg.servers) ? cfg.servers : [], subs: Array.isArray(cfg.subs) ? cfg.subs : [] };
+  return { servers: Array.isArray(cfg.servers) ? cfg.servers : [], subs: Array.isArray(cfg.subs) ? cfg.subs : [], notify: { enabled: false, chatId: '', ...cfg.notify } };
 }
 
 async function saveConfig(env, cfg) {
@@ -103,8 +106,11 @@ async function getNodes(env, server, force = false) {
     if (old.ok && now - old.fetchedAt < FRESH_MS) return old;
     if (!old.ok && now - old.checkedAt < RETRY_MS) return old;
   }
-  const keep = old && old.url === server.url ? old : null;
-  let result;
+  return saveNodes(env, server, old, await pull(server));
+}
+
+// 从服务器拉取 JSON 订阅，返回 { nodes, generator, error }，error 为空表示成功
+async function pull(server) {
   try {
     const res = await fetch(server.url, {
       headers: { 'User-Agent': 'easyxray-merge', Accept: 'application/json' },
@@ -117,21 +123,140 @@ async function getNodes(env, server, force = false) {
     const nodes = data.nodes
       .filter((n) => n && typeof n.link === 'string' && typeof n.mihomo === 'string' && typeof n.label === 'string')
       .map((n) => ({ protocol: String(n.protocol || ''), label: n.label, link: n.link.trim(), mihomo: n.mihomo }));
-    result = { url: server.url, ok: true, nodes, fetchedAt: now, checkedAt: now, error: '', generator: String(data.generator || '') };
+    return { nodes, generator: String(data.generator || ''), error: '' };
   } catch (e) {
-    const msg = e && e.name === 'TimeoutError' ? '连接超时' : e && e.message ? e.message : String(e);
-    result = {
-      url: server.url,
-      ok: false,
-      nodes: keep ? keep.nodes : [],
-      fetchedAt: keep ? keep.fetchedAt : 0,
-      checkedAt: now,
-      error: msg,
-      generator: keep ? keep.generator : '',
-    };
+    return { nodes: [], generator: '', error: e && e.name === 'TimeoutError' ? '连接超时' : (e && e.message) || '连接失败' };
   }
-  await env.EZX.put(key, JSON.stringify(result));
+}
+
+// 把拉取结果写进缓存；失败时保留上次的节点
+async function saveNodes(env, server, old, got) {
+  const now = Date.now();
+  const keep = old && old.url === server.url ? old : { nodes: [], fetchedAt: 0, generator: '' };
+  const result = got.error
+    ? { url: server.url, ok: false, nodes: keep.nodes, fetchedAt: keep.fetchedAt, checkedAt: now, error: got.error, generator: keep.generator }
+    : { url: server.url, ok: true, nodes: got.nodes, fetchedAt: now, checkedAt: now, error: '', generator: got.generator };
+  await env.EZX.put('cache:' + server.id, JSON.stringify(result));
   return result;
+}
+
+// ---------- 掉线检查与 Telegram 通知 ----------
+
+// 定时任务：逐台检查 JSON 订阅和各 TCP 节点端口。连续 ALERT_AFTER 次失败发一条掉线通知，恢复后再发一条。
+// 只在状态变化时写 KV。Worker 不支持 UDP，查不了 Hysteria2；检查从 Cloudflare 的网络发出，也发现不了国内被墙
+async function monitor(env) {
+  const cfg = await loadConfig(env);
+  const states = (await env.EZX.get('monitor', 'json')) || {};
+  const before = JSON.stringify(states);
+  for (const id of Object.keys(states)) if (!cfg.servers.some((s) => s.id === id)) delete states[id];
+  const messages = [];
+  for (const server of cfg.servers) {
+    const cached = await env.EZX.get('cache:' + server.id, 'json');
+    const old = cached && cached.url === server.url ? cached : null;
+    const { got, problems } = await inspect(env, server, old);
+    if (!old || Date.now() - old.checkedAt >= CRON_REFRESH_MS || (!got.error && !old.ok)) await saveNodes(env, server, old, got);
+    const st = states[server.id];
+    if (problems.length === 0) {
+      if (st && st.alerted) messages.push({ id: server.id, text: '🟢 ' + server.name + ' 已恢复\n中断约 ' + duration(Date.now() - st.since) });
+      else delete states[server.id];
+      continue;
+    }
+    const next = st || { fails: 0, since: Date.now(), alerted: false, reason: '' };
+    next.fails = Math.min(next.fails + 1, ALERT_AFTER);
+    if (!next.alerted) next.reason = problems.join('；');
+    states[server.id] = next;
+    if (next.fails >= ALERT_AFTER && !next.alerted) {
+      messages.push({ id: server.id, down: true, text: '🔴 ' + server.name + ' 有问题\n' + problems.join('\n') + '\n开始时间：' + localTime(next.since) });
+    }
+  }
+  const active = cfg.notify.enabled && cfg.notify.chatId && env.TELEGRAM_BOT_TOKEN;
+  for (const m of messages) {
+    if (active) {
+      const error = await sendTelegram(env, cfg.notify.chatId, m.text);
+      if (error) {
+        console.error('Telegram 通知发送失败：' + error);
+        continue; // 状态不变，下次检查时重发
+      }
+      if (m.down) states[m.id].alerted = true;
+    }
+    if (!m.down) delete states[m.id];
+  }
+  const after = JSON.stringify(states);
+  if (after !== before) await env.EZX.put('monitor', after);
+}
+
+// 检查一台服务器：拉取订阅并试连各 TCP 端口；拉取失败时用上次的节点来试端口
+async function inspect(env, server, old) {
+  const got = await pull(server);
+  const problems = got.error ? ['订阅：' + got.error] : [];
+  const closed = await closedPorts(env, got.error ? (old ? old.nodes : []) : got.nodes);
+  if (closed.length) problems.push('端口连不上：' + closed.join('、'));
+  return { got, problems };
+}
+
+// 节点里连不上的 TCP 端口（同一端口只查一次，失败的再试一次）
+async function closedPorts(env, nodes) {
+  const targets = new Map();
+  for (const n of nodes) {
+    const m = n.link.match(/^vless:\/\/[^@]+@(\[[^\]]+\]|[^:/?#]+):(\d+)/);
+    if (m) targets.set(m[1] + ':' + m[2], { hostname: m[1], port: Number(m[2]) });
+  }
+  if (targets.size === 0) return [];
+  // 本地测试没有 cloudflare:sockets，由 env 传入替代的 connect
+  const connect = env.TEST_CONNECT || (await import('cloudflare:sockets')).connect;
+  const results = await Promise.all([...targets.values()].map(async (t) => ((await tcpOpen(connect, t)) || (await tcpOpen(connect, t)) ? 0 : t.port)));
+  return results.filter(Boolean).sort((a, b) => a - b);
+}
+
+async function tcpOpen(connect, target) {
+  let socket;
+  let timer;
+  try {
+    socket = connect(target);
+    if (socket.closed) socket.closed.catch(() => {});
+    await Promise.race([
+      socket.opened,
+      new Promise((_, reject) => {
+        timer = setTimeout(() => reject(new Error('timeout')), CONNECT_TIMEOUT_MS);
+      }),
+    ]);
+    return true;
+  } catch (e) {
+    return false;
+  } finally {
+    clearTimeout(timer);
+    if (socket) Promise.resolve(socket.close()).catch(() => {});
+  }
+}
+
+function duration(ms) {
+  const m = Math.max(1, Math.round(ms / 60000));
+  return m < 60 ? m + ' 分钟' : Math.floor(m / 60) + ' 小时 ' + (m % 60) + ' 分钟';
+}
+
+function localTime(ms) {
+  return new Date(ms).toLocaleString('zh-CN', { timeZone: 'Asia/Shanghai', hour12: false }) + '（北京时间）';
+}
+
+// 调用 Telegram Bot API；错误信息里不带请求地址，因为地址里有机器人令牌
+async function telegram(env, method, body) {
+  if (!env.TELEGRAM_BOT_TOKEN) return { error: '还没有设置加密变量 TELEGRAM_BOT_TOKEN' };
+  try {
+    const res = await fetch('https://api.telegram.org/bot' + env.TELEGRAM_BOT_TOKEN + '/' + method, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+      signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
+    });
+    const data = await res.json();
+    return data.ok ? { result: data.result } : { error: 'Telegram 返回错误：' + (data.description || res.status) };
+  } catch (e) {
+    return { error: '连接 Telegram 失败' };
+  }
+}
+
+async function sendTelegram(env, chatId, message) {
+  return (await telegram(env, 'sendMessage', { chat_id: chatId, text: message })).error || '';
 }
 
 // ---------- 订阅 ----------
@@ -255,7 +380,9 @@ async function state(env, url) {
         ? { ok: c.ok, nodes: c.nodes.length, protocols: [...new Set(c.nodes.map((n) => n.protocol))], fetchedAt: c.fetchedAt, checkedAt: c.checkedAt, error: c.error, generator: c.generator }
         : null;
   }
-  return { base: url.origin, protocols: PROTOCOLS, servers: cfg.servers, subs: cfg.subs, status };
+  const monitorState = (await env.EZX.get('monitor', 'json')) || {};
+  const notify = { ...cfg.notify, tokenSet: Boolean(env.TELEGRAM_BOT_TOKEN) };
+  return { base: url.origin, protocols: PROTOCOLS, servers: cfg.servers, subs: cfg.subs, status, monitor: monitorState, notify };
 }
 
 function cleanName(v) {
@@ -335,6 +462,38 @@ async function mutate(env, cfg, action, b) {
       s.token = randomHex(32);
       await saveConfig(env, cfg);
       return { ok: true };
+    }
+    case 'check': {
+      const results = [];
+      for (const s of cfg.servers) {
+        const old = await env.EZX.get('cache:' + s.id, 'json');
+        results.push({ name: s.name, problems: (await inspect(env, s, old && old.url === s.url ? old : null)).problems });
+      }
+      return { ok: true, results };
+    }
+    case 'notify-save': {
+      const chatId = String(b.chatId || '').trim();
+      if (chatId && !/^-?\d{1,20}$/.test(chatId)) return { error: 'Chat ID 应该是一串数字' };
+      if (b.enabled && !chatId) return { error: '请先填写 Chat ID' };
+      if (b.enabled && !env.TELEGRAM_BOT_TOKEN) return { error: '还没有设置加密变量 TELEGRAM_BOT_TOKEN' };
+      cfg.notify = { enabled: Boolean(b.enabled), chatId };
+      await saveConfig(env, cfg);
+      return { ok: true };
+    }
+    case 'notify-chats': {
+      const r = await telegram(env, 'getUpdates', { allowed_updates: ['message'] });
+      if (r.error) return r;
+      const chats = new Map();
+      for (const u of r.result) {
+        const c = u.message && u.message.chat;
+        if (c) chats.set(c.id, { id: String(c.id), name: c.title || [c.first_name, c.last_name].filter(Boolean).join(' ') || c.username || '', username: c.username || '' });
+      }
+      return { ok: true, chats: [...chats.values()] };
+    }
+    case 'notify-test': {
+      if (!cfg.notify.chatId) return { error: '请先填写并保存 Chat ID' };
+      const error = await sendTelegram(env, cfg.notify.chatId, '✅ easyxray 合并订阅：测试通知');
+      return error ? { error } : { ok: true };
     }
     default:
       return { error: '未知操作' };
@@ -424,6 +583,9 @@ const ADMIN_HTML = `<!DOCTYPE html>
   <h2>订阅</h2>
   <div id="subs"></div>
   <div class="card" id="subForm"></div>
+
+  <h2>掉线通知</h2>
+  <div class="card" id="notify"></div>
 </main>
 <div class="msg" id="msg"></div>
 <script>
@@ -470,10 +632,12 @@ function render() {
     if (!st) info = el('span', { class: 'dim' }, '还没有拉取');
     else if (st.ok) info = el('span', { class: 'ok' }, '正常 · ' + st.nodes + ' 个节点 · ' + ago(st.fetchedAt) + '更新');
     else info = el('span', { class: 'bad' }, '拉取失败：' + st.error + (st.nodes ? '（使用 ' + ago(st.fetchedAt) + '的 ' + st.nodes + ' 个节点）' : ''));
+    const mon = S.monitor[s.id];
     sv.append(el('div', { class: 'card' },
       el('div', { class: 'row' },
         el('div', { class: 'grow' }, el('div', { class: 'name' }, s.name), el('code', { class: 'dim' }, maskUrl(s.url)), el('div', {}, info,
-          st && st.protocols && st.protocols.length ? el('span', { class: 'dim' }, ' · ' + st.protocols.map(protoTitle).join('、')) : null)),
+          st && st.protocols && st.protocols.length ? el('span', { class: 'dim' }, ' · ' + st.protocols.map(protoTitle).join('、')) : null),
+          mon ? el('div', { class: 'bad' }, '检查发现问题：' + mon.reason + '（' + ago(mon.since) + '开始）') : null),
         el('button', { onclick: () => editServer(s) }, '修改'),
         el('button', { onclick: async () => { await call('server-refresh', { id: s.id }); await load(); toast('已刷新'); } }, '刷新'),
         el('button', { class: 'danger', onclick: async () => { if (confirm('删除服务器「' + s.name + '」？订阅里将不再有它的节点')) { await call('server-del', { id: s.id }); await load(); } } }, '删除'))));
@@ -503,6 +667,35 @@ function render() {
       preview));
   }
   subForm(null);
+  notifyForm();
+}
+
+function notifyForm() {
+  const n = S.notify;
+  const chat = el('input', { type: 'text', placeholder: 'Chat ID', value: n.chatId });
+  const on = el('input', { type: 'checkbox', checked: n.enabled });
+  const found = el('div');
+  const save = async () => { await call('notify-save', { enabled: on.checked, chatId: chat.value }); await load(); };
+  $('notify').replaceChildren(
+    n.tokenSet ? '' : el('div', { class: 'bad' }, '还没有设置机器人令牌：在 Worker 的「变量和机密」里添加机密 TELEGRAM_BOT_TOKEN。'),
+    el('div', { class: 'dim' }, '每 5 分钟检查一次每台服务器的订阅和 TCP 端口，连续两次失败发 Telegram 通知，恢复后再发一条。查不了 Hysteria2（UDP），也发现不了在国内被墙。'),
+    el('div', { class: 'row', style: 'margin-top:8px' },
+      el('label', { class: 'chk' }, on, '开启通知'),
+      el('div', { style: 'flex: 0 1 180px' }, chat),
+      el('button', { class: 'primary', onclick: async () => { await save(); toast('已保存'); } }, '保存'),
+      el('button', { onclick: async () => {
+        const r = await call('notify-chats', {});
+        found.replaceChildren(r.chats.length
+          ? el('div', { class: 'row', style: 'margin-top:8px' }, el('span', { class: 'dim' }, '选择接收通知的人：'), r.chats.map((c) => el('button', { onclick: () => { chat.value = c.id; on.checked = true; toast('已填入，请点保存'); } }, c.name + (c.username ? ' @' + c.username : ''))))
+          : el('div', { class: 'dim', style: 'margin-top:8px' }, '没有找到。先在 Telegram 里给机器人发一条消息，再点一次。'));
+      } }, '查找 Chat ID'),
+      el('button', { onclick: async () => { await save(); await call('notify-test', {}); toast('已发送，请看 Telegram'); } }, '发送测试通知'),
+      el('button', { onclick: async () => {
+        toast('正在检查…');
+        const r = await call('check', {});
+        found.replaceChildren(...r.results.map((x) => el('div', { class: x.problems.length ? 'bad' : 'ok' }, x.name + '：' + (x.problems.join('；') || '正常'))));
+      } }, '立即检查')),
+    found);
 }
 
 function editServer(s) {
