@@ -115,7 +115,7 @@ async function pull(server) {
     const res = await fetch(server.url, {
       headers: { 'User-Agent': 'easyxray-merge', Accept: 'application/json' },
       signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
-      cf: { cacheTtl: 0 },
+      cache: 'no-store', // 不经过 Cloudflare 缓存，否则源站出故障时可能拿到旧内容
     });
     if (!res.ok) throw new Error('HTTP ' + res.status);
     const data = await res.json();
