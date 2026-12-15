@@ -162,7 +162,7 @@ curl -fsSL https://raw.githubusercontent.com/driftray/easyxray/main/install.sh |
 |---|---|
 | `--domain 域名` | 必填，已解析到本机的域名 |
 | `--full` | 安装全部 5 个协议 |
-| `--protocols a,b` | 指定要安装的协议，例如 `--protocols reality-vision,xhttp-tls`，必须包含 `reality-vision` |
+| `--protocols a,b` | 指定要安装的协议，例如 `--protocols reality-vision,xhttp-tls`。无域名安装必须包含 `reality-vision` |
 | `--port-range 起-止` | 随机端口的范围，默认 `8000-8100` |
 | `--email 邮箱` | 第一个用户的邮箱，不填时自动生成 `随机前缀@xray.fake` |
 | `--hy2-port 端口` | Hysteria2 的端口，不填时在 `16384-16402` 内随机选择 |
@@ -185,13 +185,13 @@ bash install.sh --no-domain                                  # 只装 Reality-Vi
 bash install.sh --no-domain --full --target www.example.com  # 加上 Reality-XHTTP，指定伪装域名
 ```
 
-也可以在安装菜单中选择「3 无域名安装」。伪装域名需要支持 TLS 1.3 和 HTTP/2，且不在 Cloudflare 后面，可以用 `ezx target probe [域名]` 探测，`ezx target set 域名` 更换。为了不让服务器被人当成伪装网站的免费中转，未通过认证的回落连接传输一定量后会限速，限速参数每台服务器各不相同。
+也可以在安装菜单中选择「3 无域名安装」。伪装域名需要支持 TLS 1.3 和 HTTP/2，且不在 Cloudflare 后面，可以用 `ezx target probe [域名]` 探测，`ezx target set 域名` 更换。未通过认证的回落连接传输一定量后会限速，限速参数每台服务器各不相同。
 
 限制：只能用 Reality 协议；没有订阅地址，需要逐条导入分享链接；改用域名需要完全卸载后重新安装。
 
 ### 手动安装
 
-想自己完成每一步，可以不使用安装脚本：
+不使用安装脚本时，按以下步骤安装：
 
 ```bash
 sudo -i
@@ -245,11 +245,11 @@ mihomo 订阅里的 `easyxray` 策略组可以选：
 - **故障切换**：按节点顺序用第一个能连上的，不会因为延迟变化而更换；前面的节点恢复后会换回去
 - 任意一个节点：固定用它
 
-正在用的节点连不上时，通常十几秒内换到其他节点；只有少量请求时，最长可能要等约 5 分钟。更新订阅后，客户端可能保留以前手动选的节点，需要自己切换到「自动选择」。通用订阅没有策略组，由客户端自己管理节点。
+正在用的节点连不上时，通常十几秒内换到其他节点；只有少量请求时，最长可能要等约 5 分钟。更新订阅后，客户端可能保留以前手动选的节点，需要手动切换到「自动选择」。通用订阅没有策略组。
 
 ### 多服务器合并订阅
 
-有几台服务器时，可以用 Cloudflare Worker 把它们的节点合并成一个订阅，在客户端里按网络情况切换服务器，并给每个人一个单独的订阅地址、限定协议和服务器。每台服务器的 `ezx sub` 会显示一个 JSON 订阅地址（`https://域名/s/令牌/json`），供合并订阅读取。合并后的 mihomo 订阅还可以只在某一台服务器里自动选择。Worker 可以定时检查服务器，掉线和恢复时发 Telegram 通知。部署方法见 [extras/worker/README.md](../extras/worker/README.md)。
+用 Cloudflare Worker 把多台服务器的节点合并成一个订阅，每个人一个订阅地址，可以分别限定协议和服务器。每台服务器的 `ezx sub` 会显示一个 JSON 订阅地址（`https://域名/s/令牌/json`），供合并订阅读取。合并后的 mihomo 订阅还可以只在某一台服务器里自动选择。Worker 可以定时检查服务器，掉线和恢复时发 Telegram 通知。部署方法见 [extras/worker/README.md](../extras/worker/README.md)。
 
 ### Hysteria2 带宽
 
@@ -550,7 +550,7 @@ ezx uninstall --purge                 # 完全卸载
 
 **速度慢**
 
-运行 `sudo ezx doctor` 确认 BBR 已开启、网卡队列是 fq（更新时提示「网卡队列已换成 fq」是正常的优化）。线路丢包较多时，可以尝试 Hysteria2，并在服务端和客户端都设置带宽。
+运行 `sudo ezx doctor` 确认 BBR 已开启、网卡队列是 fq。线路丢包较多时，可以尝试 Hysteria2，并在服务端和客户端都设置带宽。
 
 ## 更新
 

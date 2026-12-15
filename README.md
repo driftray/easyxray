@@ -67,7 +67,7 @@ sudo ezx update   # 更新
 每台服务器照常安装 easyxray，再部署一个 Cloudflare Worker（免费版即可），在网页上添加服务器和订阅：
 
 - 一个订阅包含所有服务器的节点，按网络情况切换
-- 每个人一个订阅地址，例如朋友只给 Reality，自己用全部协议
+- 每个人一个订阅地址，可以分别限定协议和服务器
 - 服务器掉线时发 Telegram 通知
 
 部署方法见[多服务器合并订阅](extras/worker/README.md)。
