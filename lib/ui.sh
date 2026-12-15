@@ -42,6 +42,9 @@ ui_menu() {
     ui_row "${left}${right}"
 }
 
+# 菜单里的分组标题
+ui_group() { ui_row "${C_DIM}$*${C_RESET}"; }
+
 ui_status_dot() {
     if [[ "$1" == "on" ]]; then printf '%s●%s' "${C_GREEN}" "${C_RESET}"; else printf '%s○%s' "${C_DIM}" "${C_RESET}"; fi
 }

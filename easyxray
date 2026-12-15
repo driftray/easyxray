@@ -949,6 +949,33 @@ confirm() {
     [[ "$(ui_ask "$1（1 确认，回车取消）：")" == "1" ]]
 }
 
+# 查看订阅：只有一个用户时直接显示；多个用户时先选用户，直接回车显示全部
+menu_sub() {
+    local emails=() i choice
+    mapfile -t emails < <(jq -r '.users[].email' "${EZ_STATE}")
+    if ((${#emails[@]} == 1)); then
+        (cmd_sub)
+        ui_pause
+        return 0
+    fi
+    printf '\n'
+    ui_top
+    ui_title "$(no_domain && echo 查看分享链接 || echo 查看订阅)"
+    ui_rule
+    for i in "${!emails[@]}"; do ui_menu "$((i + 1))" "${emails[$i]}" "" ""; done
+    ui_menu 0 "返回" "" ""
+    ui_bottom
+    choice=$(ui_ask "查看第几个用户（直接回车显示全部）：")
+    if [[ -z "${choice}" ]]; then
+        (cmd_sub)
+    elif [[ "${choice}" =~ ^[0-9]+$ ]] && ((choice >= 1 && choice <= ${#emails[@]})); then
+        (cmd_sub "${emails[$((choice - 1))]}")
+    else
+        return 0
+    fi
+    ui_pause
+}
+
 menu_users() {
     local emails=() i idx
     mapfile -t emails < <(jq -r '.users[].email' "${EZ_STATE}")
@@ -961,7 +988,7 @@ menu_users() {
     done
     ui_rule
     ui_menu 1 "添加用户" 2 "删除用户"
-    ui_menu 3 "查看某个用户的订阅" 0 "返回"
+    ui_menu 0 "返回" "" ""
     ui_bottom
     case "$(ui_ask "请选择：")" in
     1) (cmd_user add "$(ui_ask "邮箱（直接回车自动生成）：")") ;;
@@ -970,14 +997,12 @@ menu_users() {
         confirm "确认删除 ${emails[$idx]}" || return 0
         (cmd_user del "${emails[$idx]}")
         ;;
-    3)
-        idx=$(pick_one "查看第几个用户（回车返回）：" "${#emails[@]}") || return 0
-        (cmd_sub "${emails[$idx]}")
-        ;;
     *) return 0 ;;
     esac
     ui_pause
 }
+
+confirm_disable() { confirm "关闭 $(proto_call "$1" title) 后，正在使用它的客户端会断开，确认"; }
 
 menu_protocols() {
     local p i=1 idx count=6
@@ -1003,9 +1028,9 @@ menu_protocols() {
     ui_row "${C_CYAN}0${C_RESET}  返回"
     ui_rule
     if no_domain; then
-        ui_row "${C_DIM}选择 1-5 切换开启/关闭；无域名模式 Reality-Vision 不能关闭；Hysteria2 开启后可以设置混淆、端口跳跃和带宽${C_RESET}"
+        ui_row "${C_DIM}选择 1-5 开启或关闭协议；无域名模式 Reality-Vision 不能关闭；Hysteria2 开启后可以设置混淆、端口跳跃和带宽${C_RESET}"
     else
-        ui_row "${C_DIM}选择 1-5 切换开启/关闭；Hysteria2 开启后可以设置混淆、端口跳跃和带宽${C_RESET}"
+        ui_row "${C_DIM}选择 1-5 开启或关闭协议；Hysteria2 开启后可以设置混淆、端口跳跃和带宽${C_RESET}"
     fi
     ui_row "${C_DIM}怀疑分享链接泄露时可以重新生成密钥，客户端更新订阅即可${C_RESET}"
     ui_bottom
@@ -1026,7 +1051,12 @@ menu_protocols() {
         menu_hysteria2
         return 0
     fi
-    if protocol_enabled "${p}"; then (cmd_protocol disable "${p}"); else (cmd_protocol enable "${p}"); fi
+    if protocol_enabled "${p}"; then
+        confirm_disable "${p}" || return 0
+        (cmd_protocol disable "${p}")
+    else
+        (cmd_protocol enable "${p}")
+    fi
     ui_pause
 }
 
@@ -1076,7 +1106,10 @@ menu_hysteria2() {
         *) (cmd_hysteria2_set bandwidth "${EZ_PICKED_BW%,*}" "${EZ_PICKED_BW#*,}") ;;
         esac
         ;;
-    5) (cmd_protocol disable hysteria2) ;;
+    5)
+        confirm_disable hysteria2 || return 0
+        (cmd_protocol disable hysteria2)
+        ;;
     *) return 0 ;;
     esac
     ui_pause
@@ -1157,7 +1190,7 @@ menu_routing() {
     mapfile -t warp_rules < <(rules_of warp-ipv4)
     printf '\n'
     ui_top
-    ui_title "分流与屏蔽管理"
+    ui_title "分流管理"
     ui_rule
     ui_row "$(ui_status_dot "${warp}") WARP $([[ "${warp}" == on ]] && echo 已开启 || echo 未开启)"
     if [[ "${warp}" == on ]]; then
@@ -1168,18 +1201,24 @@ menu_routing() {
         fi
     fi
     ui_rule
+    ui_group "WARP"
     if [[ "${warp}" == on ]]; then
-        ui_menu 1 "关闭 WARP" 2 "添加 WARP 规则"
+        ui_menu 1 "关闭 WARP" 2 "优先 IPv6：$(warp_prefers_ipv6 && echo 开 || echo 关)"
+        ui_menu 3 "添加 WARP 规则" 4 "删除 WARP 规则"
     else
-        ui_menu 1 "开启 WARP" 2 "添加 WARP 规则"
+        ui_menu 1 "开启 WARP" "" ""
     fi
-    ui_menu 3 "删除 WARP 规则" 4 "直连 / 屏蔽规则"
-    ui_menu 5 "QUIC 屏蔽：$([[ "${quic}" == on ]] && echo 开 || echo 关)" 6 "BT 屏蔽：$([[ "${bt}" == on ]] && echo 开 || echo 关)"
-    ui_menu 7 "WARP 优先 IPv6：$(warp_prefers_ipv6 && echo 开 || echo 关)" 0 "返回"
+    ui_group "直连与屏蔽"
+    ui_menu 5 "直连 / 屏蔽规则" "" ""
+    ui_menu 6 "QUIC 屏蔽：$([[ "${quic}" == on ]] && echo 开 || echo 关)" 7 "BT 屏蔽：$([[ "${bt}" == on ]] && echo 开 || echo 关)"
+    ui_menu 0 "返回" "" ""
+    ui_rule
     [[ "${warp}" == off ]] && ui_row "${C_DIM}开启 WARP 时默认分流 ${EZ_WARP_DEFAULT_RULES//,/、}${C_RESET}"
     ui_row "${C_DIM}QUIC 屏蔽默认开启：网站的 HTTP/3 改走 TCP，分流更准确，Hysteria2 的 Brutal 也更有效${C_RESET}"
     ui_bottom
     choice=$(ui_ask "请选择：")
+    # WARP 没开启时不显示 2-4
+    [[ "${warp}" == off && "${choice}" =~ ^[2-4]$ ]] && { warn "请先开启 WARP"; ui_pause; return 0; }
     case "${choice}" in
     1)
         if [[ "${warp}" == on ]]; then
@@ -1189,21 +1228,44 @@ menu_routing() {
             (cmd_warp setup)
         fi
         ;;
-    2)
-        [[ "${warp}" == on ]] || { warn "请先开启 WARP"; ui_pause; return 0; }
+    2) if warp_prefers_ipv6; then (cmd_warp ipv6 off); else (cmd_warp ipv6 on); fi ;;
+    3)
         rule_hint
         local items
         items=$(ui_ask "WARP 规则（回车返回）：")
         [[ -n "${items// /}" ]] || return 0
         (cmd_route add warp-ipv4 "${items}")
         ;;
-    3) delete_rules_of warp-ipv4 || { ui_pause; return 0; } ;;
-    4) menu_other_rules; return 0 ;;
-    5) if [[ "${quic}" == on ]]; then (cmd_route quic allow); else (cmd_route quic block); fi ;;
-    6) if [[ "${bt}" == on ]]; then (cmd_route bt allow); else (cmd_route bt block); fi ;;
-    7)
-        [[ "${warp}" == on ]] || { warn "请先开启 WARP"; ui_pause; return 0; }
-        if warp_prefers_ipv6; then (cmd_warp ipv6 off); else (cmd_warp ipv6 on); fi
+    4) delete_rules_of warp-ipv4 || { ui_pause; return 0; } ;;
+    5) menu_other_rules; return 0 ;;
+    6) if [[ "${quic}" == on ]]; then (cmd_route quic allow); else (cmd_route quic block); fi ;;
+    7) if [[ "${bt}" == on ]]; then (cmd_route bt allow); else (cmd_route bt block); fi ;;
+    *) return 0 ;;
+    esac
+    ui_pause
+}
+
+# 诊断与日志：进入后直接显示诊断结果
+menu_doctor() {
+    local debug=off
+    printf '\n'
+    (ez_doctor)
+    [[ "$(state_get .system.logLevel)" == debug ]] && debug=on
+    printf '\n'
+    ui_top
+    ui_title "诊断与日志"
+    ui_rule
+    ui_menu 1 "查看错误日志" 2 "$([[ "${debug}" == on ]] && echo 关闭 || echo 打开)调试日志"
+    ui_menu 0 "返回" "" ""
+    ui_bottom
+    case "$(ui_ask "请选择：")" in
+    1) if [[ -s "${EZ_LOG}/error.log" ]]; then (cmd_log show); else ok "错误日志是空的"; fi ;;
+    2)
+        if [[ "${debug}" == on ]]; then
+            (cmd_log normal)
+        else
+            (cmd_log debug "$(ui_ask "打开多少分钟（直接回车 30）：")")
+        fi
         ;;
     *) return 0 ;;
     esac
@@ -1275,23 +1337,25 @@ menu() {
         fi
         ui_dashboard
         ui_rule
+        ui_group "日常"
         ui_menu 1 "$(no_domain && echo 查看分享链接 || echo 查看订阅)" 2 "用户管理"
-        ui_menu 3 "协议管理" 4 "分流与屏蔽管理"
-        ui_menu 5 "诊断" 6 "版本更新"
-        ui_menu 7 "调试日志" 8 "备份与回滚"
-        ui_menu 9 "卸载" 0 "退出"
+        ui_group "配置"
+        ui_menu 3 "协议管理" 4 "分流管理"
+        ui_group "维护"
+        ui_menu 5 "诊断与日志" 6 "版本更新"
+        ui_menu 7 "备份与回滚" 8 "卸载"
+        ui_menu 0 "退出" "" ""
         ui_bottom
         choice=$(ui_ask "请选择：")
         case "${choice}" in
-        1) (cmd_sub); ui_pause ;;
+        1) menu_sub ;;
         2) menu_users ;;
         3) menu_protocols ;;
         4) menu_routing ;;
-        5) printf '\n'; (ez_doctor); ui_pause ;;
+        5) menu_doctor ;;
         6) menu_versions ;;
-        7) (cmd_log debug "$(ui_ask "打开多少分钟（直接回车 30）：")"); ui_pause ;;
-        8) menu_backup ;;
-        9) (cmd_uninstall) && return 0 ;;
+        7) menu_backup ;;
+        8) (cmd_uninstall) && return 0 ;;
         0 | '') return 0 ;;
         esac
     done

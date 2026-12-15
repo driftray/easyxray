@@ -68,6 +68,8 @@ ez_doctor() {
     fi
     if [[ "$(sysctl -n net.ipv4.tcp_congestion_control 2>/dev/null)" != "bbr" ]]; then
         doc_bad "BBR 没有开启（跨境线路上会很慢）"
+    elif ! bbr_persistent; then
+        doc_warn "BBR 已开启，但重启后会失效（运行 ezx apply 修复）"
     elif qdisc_is_fq; then
         doc_ok "BBR 已开启，网卡队列 fq"
     else

@@ -215,9 +215,31 @@ qdisc_is_fq() {
     ! tc qdisc show dev "${dev}" 2>/dev/null | grep -qv -e '^qdisc mq ' -e '^qdisc fq '
 }
 
+bbr_active() { [[ "$(sysctl -n net.ipv4.tcp_congestion_control 2>/dev/null)" == "bbr" ]]; }
+
+# 开机时会读到的设置里，最后生效的是不是 BBR。新系统（如 Ubuntu 26.04）开机不再读 /etc/sysctl.conf，只写在那里的设置重启后会丢
+bbr_persistent() {
+    [[ "$(systemd-analyze cat-config sysctl.d 2>/dev/null |
+        sed -nE 's/^[[:space:]]*-?net[./]ipv4[./]tcp_congestion_control[[:space:]]*=[[:space:]]*([a-z0-9_]+).*/\1/p' | tail -n 1)" == "bbr" ]]
+}
+
+# BBR 正在用但重启后会丢时，写进 easyxray 的配置文件；写在 /etc/sysctl.conf 里却没有生效时，重新开启。
+# 没有开过 BBR 的不动
+keep_bbr() {
+    if bbr_active; then
+        bbr_persistent && return 0
+        sysctl_conf_set net.core.default_qdisc fq
+        sysctl_conf_set net.ipv4.tcp_congestion_control bbr
+        ok "已保存 BBR 设置，重启后仍然有效"
+    elif grep -qsE '^[[:space:]]*net[./]ipv4[./]tcp_congestion_control[[:space:]]*=[[:space:]]*bbr' /etc/sysctl.conf; then
+        enable_bbr
+    fi
+}
+
 enable_bbr() {
     no_system && return 0
-    if [[ "$(sysctl -n net.ipv4.tcp_congestion_control 2>/dev/null)" == "bbr" ]]; then
+    if bbr_active; then
+        keep_bbr
         apply_fq_qdisc
         return 0
     fi
@@ -282,6 +304,7 @@ ensure_security() {
     local v
     migrate_sysctl_conf
     cert_prefer_p384
+    keep_bbr
     apply_fq_qdisc
     disable_mptcp
     xray_too_old || return 0

@@ -401,5 +401,40 @@ x install --restore "${R}/nd.tar.gz" --address 192.0.2.20 >/dev/null 2>&1
 check "从备份恢复无域名配置，使用新服务器的 IP" bash -c "jq -e '.noDomain == true and .address == \"192.0.2.20\" and .realityTarget == \"www.example.org\"' ${S} >/dev/null && links | grep -q '@192.0.2.20:443'"
 check "恢复后配置有效" xray_ok
 
+# 菜单：从标准输入给出选择
+x uninstall --purge >/dev/null 2>&1 <<<"y"
+mkdir -p "${R}/etc/easyxray"
+x install --no-domain --target www.example.org --address 192.0.2.10 --full --email alice@example.com >/dev/null 2>&1
+x user add bob@example.com >/dev/null 2>&1
+pick() { printf '%b' "$1" | x menu 2>&1; }
+check "主菜单分组显示" bash -c "grep -q 日常 <<<'$(pick '0\n')' && grep -q '诊断与日志' <<<'$(pick '0\n')'"
+check "多个用户时先选用户" bash -c "grep -q 'bob@example.com' <<<'$(pick '1\n0\n0\n')'"
+pick '3\n4\n\n0\n' >/dev/null
+check "菜单关闭协议前要确认" jq -e '.protocols["reality-xhttp"].enabled == true' "${S}"
+pick '3\n4\n1\n\n0\n' >/dev/null
+check "菜单确认后关闭协议" jq -e '.protocols["reality-xhttp"].enabled == false' "${S}"
+check "WARP 未开启时不能添加 WARP 规则" bash -c "grep -q '请先开启 WARP' <<<'$(pick '4\n3\n\n0\n')'"
+pick '4\n6\n\n0\n' >/dev/null
+check "菜单切换 QUIC 屏蔽" jq -e '.routing.blockQUIC == false' "${S}"
+pick '5\n2\n10\n\n0\n' >/dev/null
+check "菜单打开调试日志" jq -e '.system.logLevel == "debug"' "${S}"
+pick '5\n2\n\n0\n' >/dev/null
+check "菜单关闭调试日志" jq -e '.system.logLevel == "warning"' "${S}"
+
+# BBR 持久化：用假的 sysctl 和 systemd-analyze，不碰本机设置。$1=正在用的算法，$2=开机会读到的算法
+bbr_conf() {
+    rm -f "${R}/bbr.conf"
+    EZ_HOME=${EZ_HOME} FAKE_NOW=$1 FAKE_BOOT=$2 EZ_CONF=${R}/bbr.conf bash -c '
+        for f in common protocol system; do source "${EZ_HOME}/lib/${f}.sh"; done
+        EZ_SYSCTL_CONF=${EZ_CONF}
+        sysctl() { echo "${FAKE_NOW}"; }
+        systemd-analyze() { printf "net.ipv4.tcp_congestion_control = cubic\n# 注释\nnet.ipv4.tcp_congestion_control = %s\n" "${FAKE_BOOT}"; }
+        keep_bbr' >/dev/null 2>&1
+    cat "${R}/bbr.conf" 2>/dev/null
+}
+check "BBR 重启后会丢时写进自己的配置" bash -c "[[ '$(bbr_conf bbr cubic | xargs)' == 'net.core.default_qdisc=fq net.ipv4.tcp_congestion_control=bbr' ]]"
+check "BBR 重启后仍有效时不写配置" bash -c "[[ -z '$(bbr_conf bbr bbr)' ]]"
+check "没有开过 BBR 时不改动" bash -c "[[ -z '$(bbr_conf cubic cubic)' ]]"
+
 printf '\n通过 %d，失败 %d\n' "${pass}" "${fail}"
 ((fail == 0))
