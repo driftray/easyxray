@@ -11,7 +11,9 @@
   - [从备份恢复](#从备份恢复)
 - [客户端设置](#客户端设置)
   - [推荐客户端](#推荐客户端)
+  - [mihomo 策略组](#mihomo-策略组)
   - [多服务器合并订阅](#多服务器合并订阅)
+  - [Hysteria2 带宽](#hysteria2-带宽)
 - [菜单使用说明](#菜单使用说明)
 - [命令参考](#命令参考)
 - [工作原理](#工作原理)
@@ -29,6 +31,8 @@
 - **少暴露端口**：推荐安装只启用两个协议。除 Reality-Vision 固定使用 443 外，其他协议的端口在指定范围内随机选择。
 - **独立的密钥**：Reality 密钥、shortId、XHTTP 路径和 Hysteria2 混淆密码都在安装时随机生成，怀疑泄露时可以随时重新生成。
 - **多用户**：用户以邮箱区分，每个用户有独立的订阅地址。
+- **自动切换节点**：mihomo 订阅自带「自动选择」和「故障切换」，见[mihomo 策略组](#mihomo-策略组)。
+- **多服务器合并订阅**（可选）：用 Cloudflare Worker 把几台服务器合并成一个订阅，可以给每个人限定协议和服务器，服务器掉线时发 Telegram 通知，见[多服务器合并订阅](#多服务器合并订阅)。
 - **WARP 分流**：一键开启 WARP，默认将 `geosite:cn`、`geoip:cn` 分流到 WARP，优先走 WARP 的 IPv6、不通时用 IPv4。添加规则时直接写 `anthropic`、`openai` 等名称即可，会自动在 geosite 列表中查找。geo 数据每周自动更新。
 - **屏蔽 BT**：默认屏蔽 BT 下载，避免 VPS 收到版权投诉。
 - **备份与迁移**：一条命令导出备份，在新服务器上恢复后沿用原来的用户和密钥，客户端不用重新导入。
@@ -229,19 +233,23 @@ sudo ezx sub
 | v2rayN | Windows、macOS、Linux | [GitHub](https://github.com/2dust/v2rayN/releases) | 使用默认设置 |
 | FlClash | Windows、macOS、Linux、Android | [GitHub](https://github.com/chen08209/FlClash/releases) | 导入 mihomo 订阅地址。macOS 首次打开如果提示无法验证，在「系统设置 → 隐私与安全性」中选择「仍要打开」 |
 
-mihomo 订阅里的 `easyxray` 策略组可以选：
-
-- **自动选择**（默认）：每 5 分钟测试一次，用延迟最低的节点
-- **故障切换**：按节点顺序用第一个能连上的，不会因为延迟变化而更换
-- 任意一个节点：固定用它
-
 其他 mihomo 内核的客户端（如 Clash Verge）也使用专用的 mihomo 订阅地址，配置已包含连接 Reality 需要的设置，mihomo v1.19.33 上 5 个协议均已测试通过。
 
 sing-box 内核的客户端（如 Hiddify、Karing）目前还不支持 Xray 26.9.8 起 Reality 要求的 X25519MLKEM768（[SagerNet/sing-box#4520](https://github.com/SagerNet/sing-box/issues/4520)），sing-box v1.14.4 实测无法连接 Reality-Vision，Reality-XHTTP 依赖同样的握手，可以改用 Hysteria2、XHTTP-TLS 或 VLESS-TLS-Vision。
 
+### mihomo 策略组
+
+mihomo 订阅里的 `easyxray` 策略组可以选：
+
+- **自动选择**（默认）：使用中每 5 分钟测试一次，用延迟最低的节点
+- **故障切换**：按节点顺序用第一个能连上的，不会因为延迟变化而更换；前面的节点恢复后会换回去
+- 任意一个节点：固定用它
+
+正在用的节点连不上时，通常十几秒内换到其他节点；只有少量请求时，最长可能要等约 5 分钟。更新订阅后，客户端可能保留以前手动选的节点，需要自己切换到「自动选择」。通用订阅没有策略组，由客户端自己管理节点。
+
 ### 多服务器合并订阅
 
-有几台服务器时，可以用 Cloudflare Worker 把它们的节点合并成一个订阅，在客户端里按网络情况切换服务器，并给每个人一个单独的订阅地址、限定协议和服务器。每台服务器的 `ezx sub` 会显示一个 JSON 订阅地址（`https://域名/s/令牌/json`），供合并订阅读取。部署方法见 [extras/worker/README.md](../extras/worker/README.md)。
+有几台服务器时，可以用 Cloudflare Worker 把它们的节点合并成一个订阅，在客户端里按网络情况切换服务器，并给每个人一个单独的订阅地址、限定协议和服务器。每台服务器的 `ezx sub` 会显示一个 JSON 订阅地址（`https://域名/s/令牌/json`），供合并订阅读取。合并后的 mihomo 订阅还可以只在某一台服务器里自动选择。Worker 可以定时检查服务器，掉线和恢复时发 Telegram 通知。部署方法见 [extras/worker/README.md](../extras/worker/README.md)。
 
 ### Hysteria2 带宽
 
@@ -282,10 +290,11 @@ Hysteria2 默认使用 BBR，不用填写带宽。丢包率高的线路需要服
 
 ### 1. 查看订阅
 
-显示每个用户的订阅地址、二维码和各协议的分享链接。每个用户的令牌不同，有两个订阅地址：
+显示每个用户的订阅地址、二维码和各协议的分享链接。每个用户的令牌不同，有三个订阅地址：
 
 - 通用订阅（Shadowrocket、v2rayN）：`https://你的域名/s/随机令牌`
 - mihomo 订阅（FlClash、Clash Verge 等）：`https://你的域名/s/随机令牌/mihomo`
+- JSON 订阅（给[多服务器合并订阅](#多服务器合并订阅)使用，不用导入客户端）：`https://你的域名/s/随机令牌/json`
 
 无域名安装时显示为「查看分享链接」。
 
@@ -541,7 +550,7 @@ ezx uninstall --purge                 # 完全卸载
 
 **速度慢**
 
-运行 `sudo ezx doctor` 确认 BBR 已开启。线路丢包较多时，可以尝试 Hysteria2，并在服务端和客户端都设置带宽。
+运行 `sudo ezx doctor` 确认 BBR 已开启、网卡队列是 fq（更新时提示「网卡队列已换成 fq」是正常的优化）。线路丢包较多时，可以尝试 Hysteria2，并在服务端和客户端都设置带宽。
 
 ## 更新
 
@@ -559,6 +568,7 @@ sudo ezx update
 状态文件、用户、端口和密钥都不受影响，客户端不需要重新导入订阅。
 
 Linux 内核的安全漏洞只能通过系统更新修复，建议定期运行 `apt update && apt upgrade`，安装了新内核后重启服务器。
+
 ## 卸载
 
 ```bash

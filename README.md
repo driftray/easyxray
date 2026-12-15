@@ -14,7 +14,7 @@
 
 ---
 
-easyxray 是一个用 Bash 编写的 Xray 服务器管理工具：一条命令安装，支持 Reality、Hysteria2、XHTTP 等 5 种协议，用中文菜单管理用户、订阅和 WARP 分流，支持一键更新和备份迁移。
+easyxray 是一个用 Bash 编写的 Xray 服务器管理工具：一条命令安装，支持 Reality、Hysteria2、XHTTP 等 5 种协议，用中文菜单管理用户、订阅和 WARP 分流，支持多台服务器合并订阅、一键更新和备份迁移。
 
 完整说明见 **[使用说明](docs/guide.md)**。
 
@@ -24,7 +24,10 @@ easyxray 是一个用 Bash 编写的 Xray 服务器管理工具：一条命令�
 - **安装与更新安全**：不运行第三方脚本，程序和 Xray 都校验 SHA256。
 - **防主动探测**：所有 TCP 端口对外都是同一个 Nginx 网站，Hysteria2 也返回同一个伪装站。
 - **多用户与订阅**：每个用户有独立的订阅地址，支持通用订阅和 mihomo 订阅。
-- **WARP 分流**：一键开启，直接写 `anthropic`、`openai` 等名称即可添加规则。
+- **自动切换节点**：mihomo 订阅自带「自动选择」和「故障切换」，节点连不上时自动换到其他节点。
+- **多服务器合并订阅**（可选）：用 Cloudflare Worker 把几台服务器合并成一个订阅，给每个人单独的订阅地址，可以限定协议和服务器。
+- **掉线通知**（可选）：合并订阅的 Worker 定时检查每台服务器，掉线和恢复时发 Telegram 通知。
+- **WARP 分流**：一键开启，优先使用 IPv6，直接写 `anthropic`、`openai` 等名称即可添加规则。
 - **备份与迁移**：换服务器后沿用原来的用户和密钥，客户端不用重新导入。
 - **中文菜单**：所有操作都用数字选择，也都有对应的命令。
 
@@ -59,6 +62,16 @@ sudo ezx doctor   # 诊断
 sudo ezx update   # 更新
 ```
 
+## 多台服务器
+
+每台服务器照常安装 easyxray，再部署一个 Cloudflare Worker（免费版即可），在网页上添加服务器和订阅：
+
+- 一个订阅包含所有服务器的节点，按网络情况切换
+- 每个人一个订阅地址，例如朋友只给 Reality，自己用全部协议
+- 服务器掉线时发 Telegram 通知
+
+部署方法见[多服务器合并订阅](extras/worker/README.md)。
+
 ## 客户端
 
 | 客户端 | 平台 | 说明 |
@@ -72,7 +85,8 @@ sing-box 内核的客户端目前连不上 Reality，详见[客户端设置](doc
 ## 文档
 
 - [安装](docs/guide.md#安装)：非交互式安装、无域名安装、从备份恢复
-- [客户端设置](docs/guide.md#客户端设置)：Hysteria2 带宽等设置
+- [客户端设置](docs/guide.md#客户端设置)：自动选择和故障切换、Hysteria2 带宽等设置
+- [多服务器合并订阅](extras/worker/README.md)：部署 Worker、管理订阅、掉线通知
 - [菜单使用说明](docs/guide.md#菜单使用说明)
 - [命令参考](docs/guide.md#命令参考)
 - [工作原理](docs/guide.md#工作原理) 和 [文件位置](docs/guide.md#文件位置)
