@@ -11,6 +11,7 @@
   - [从备份恢复](#从备份恢复)
 - [客户端设置](#客户端设置)
   - [推荐客户端](#推荐客户端)
+  - [多服务器合并订阅](#多服务器合并订阅)
 - [菜单使用说明](#菜单使用说明)
 - [命令参考](#命令参考)
 - [工作原理](#工作原理)
@@ -231,6 +232,12 @@ sudo ezx sub
 其他 mihomo 内核的客户端（如 Clash Verge）也使用专用的 mihomo 订阅地址，配置已包含连接 Reality 需要的设置，mihomo v1.19.33 上 5 个协议均已测试通过。
 
 sing-box 内核的客户端（如 Hiddify、Karing）目前还不支持 Xray 26.9.8 起 Reality 要求的 X25519MLKEM768（[SagerNet/sing-box#4520](https://github.com/SagerNet/sing-box/issues/4520)），sing-box v1.14.4 实测无法连接 Reality-Vision，Reality-XHTTP 依赖同样的握手，可以改用 Hysteria2、XHTTP-TLS 或 VLESS-TLS-Vision。
+
+### 多服务器合并订阅
+
+有几台服务器时，可以用 Cloudflare Worker 把它们的节点合并成一个订阅，在客户端里按网络情况切换服务器，并给每个人一个单独的订阅地址、限定协议和服务器。每台服务器的 `ezx sub` 会显示一个 JSON 订阅地址（`https://域名/s/令牌/json`），供合并订阅读取。部署方法见 [extras/worker/README.md](../extras/worker/README.md)。
+
+### Hysteria2 带宽
 
 Hysteria2 默认使用 BBR，不用填写带宽。丢包率高的线路需要服务端和客户端都设置上下行带宽才会启用 Brutal，只填一端不生效：服务端在安装时选择，或用 `ezx protocol set hysteria2 bandwidth` 设置，可以填 VPS 官方标称带宽或现场测速；客户端按自己宽带的实际速度填写，下行建议填实测下载速度的 80%~90%。代理网站的 HTTP/3 时 Brutal 效果有限，所以新安装默认打开 QUIC 屏蔽（对所有协议生效），从旧版本升级的可以手动打开。修改 Hysteria2 的端口、混淆或端口跳跃后，在客户端中更新订阅。
 

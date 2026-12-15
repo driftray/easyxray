@@ -417,6 +417,8 @@ cmd_sub() {
             ui_blank
             ui_row "mihomo 订阅地址（FlClash、Clash Verge 等）"
             ui_row "${C_GREEN}${url}/mihomo${C_RESET}"
+            ui_blank
+            ui_row "${C_DIM}JSON 订阅（给多服务器合并订阅用）：${url}/json${C_RESET}"
         fi
         ui_bottom
         no_domain || { command -v qrencode >/dev/null 2>&1 && qrencode -t ANSIUTF8 -m 2 "${url}"; }

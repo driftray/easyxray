@@ -1,0 +1,172 @@
+// worker.js 的本地测试：用内存模拟 KV 和各服务器的 JSON 订阅，不需要 Cloudflare 账号
+// 用法：node extras/worker/test.mjs [easyxray 生成的 JSON 订阅文件]
+// 给了文件时，用它当第一台服务器的数据（检验与 easyxray 实际输出的兼容性）
+import { readFileSync } from 'node:fs';
+import worker from './worker.js';
+
+let pass = 0;
+let fail = 0;
+function check(name, cond) {
+  if (cond) {
+    pass++;
+    console.log('  ok    ' + name);
+  } else {
+    fail++;
+    console.log('  FAIL  ' + name);
+  }
+}
+
+class MemKV {
+  constructor() {
+    this.m = new Map();
+    this.puts = 0;
+  }
+  async get(k, type) {
+    const v = this.m.get(k);
+    if (v === undefined) return null;
+    return type === 'json' ? JSON.parse(v) : v;
+  }
+  async put(k, v) {
+    this.puts++;
+    this.m.set(k, v);
+  }
+  async delete(k) {
+    this.m.delete(k);
+  }
+}
+
+function sampleNodes(user, host) {
+  const mk = (protocol, label, link, extra) => ({
+    protocol,
+    title: label,
+    name: user + '_' + label,
+    label,
+    link: link + '#' + encodeURIComponent(user + '_' + label),
+    mihomo: '  - name: "' + user + '_' + label + '"\n    type: ' + extra + '\n    server: ' + host + '\n    port: 443',
+  });
+  return {
+    format: 'easyxray-nodes',
+    version: 1,
+    generator: 'easyxray test',
+    nodes: [
+      mk('reality-vision', 'Reality-Vision', 'vless://u@' + host + ':443?security=reality&type=tcp', 'vless'),
+      mk('hysteria2', 'Hysteria2', 'hysteria2://u@' + host + ':16390?sni=' + host, 'hysteria2'),
+      mk('xhttp-tls', 'XHTTP-TLS', 'vless://u@' + host + ':8001?security=tls&type=xhttp', 'vless'),
+    ],
+  };
+}
+
+const sampleFile = process.argv[2];
+const servers = {
+  ['https://a.example.com/s/' + 'a'.repeat(32) + '/json']: sampleFile ? JSON.parse(readFileSync(sampleFile, 'utf8')) : sampleNodes('share', 'a.example.com'),
+  ['https://b.example.com/s/' + 'b'.repeat(32) + '/json']: sampleNodes('share', 'b.example.com'),
+};
+const down = new Set();
+let fetches = 0;
+globalThis.fetch = async (url) => {
+  fetches++;
+  const u = String(url);
+  if (down.has(u)) throw new Error('connect failed');
+  if (!servers[u]) return new Response('nope', { status: 404 });
+  return new Response(JSON.stringify(servers[u]), { headers: { 'Content-Type': 'application/json' } });
+};
+
+const env = { EZX: new MemKV(), ADMIN_PASSWORD: 'test-password' };
+const ctx = { waitUntil() {} };
+const ORIGIN = 'https://sub.example.com';
+const auth = 'Basic ' + btoa('admin:test-password');
+const req = (path, opts = {}) => worker.fetch(new Request(ORIGIN + path, opts), env, ctx);
+const post = (action, body, headers = {}) =>
+  req('/admin/api/' + action, {
+    method: 'POST',
+    headers: { Authorization: auth, 'Content-Type': 'application/json', 'X-Requested-With': 'easyxray', ...headers },
+    body: JSON.stringify(body),
+  });
+const getState = async () => (await req('/admin/api/state', { headers: { Authorization: auth } })).json();
+const decode = (b64) => new TextDecoder().decode(Uint8Array.from(atob(b64), (c) => c.charCodeAt(0)));
+
+console.log('认证');
+check('未登录访问管理页返回 401', (await req('/admin')).status === 401);
+check('密码错误返回 401', (await req('/admin', { headers: { Authorization: 'Basic ' + btoa('admin:wrong') } })).status === 401);
+const page = await req('/admin', { headers: { Authorization: auth } });
+check('密码正确能打开管理页', page.status === 200 && (await page.text()).includes('easyxray 合并订阅'));
+check('管理页禁止被嵌入', page.headers.get('X-Frame-Options') === 'DENY');
+check('不带 X-Requested-With 的 POST 被拒绝', (await post('server-add', { name: 'x', url: 'https://x' }, { 'X-Requested-With': '' })).status === 403);
+check('没设密码时管理页关闭', (await worker.fetch(new Request(ORIGIN + '/admin'), { EZX: env.EZX }, ctx)).status === 503);
+check('其他路径返回 404', (await req('/')).status === 404);
+
+console.log('服务器');
+const ua = Object.keys(servers)[0];
+const ub = Object.keys(servers)[1];
+check('地址格式不对时拒绝', (await post('server-add', { name: '日本', url: 'http://a.example.com/s/123/json' })).status === 400);
+check('添加第一台', (await post('server-add', { name: '日本', url: ua })).status === 200);
+check('同名拒绝', (await post('server-add', { name: '日本', url: ub })).status === 400);
+check('添加第二台', (await post('server-add', { name: '美国', url: ub })).status === 200);
+let st = await getState();
+const [ja, us] = st.servers;
+const refresh = await (await post('server-refresh', {})).json();
+check('刷新后两台都拉取成功', refresh.results.every((r) => r.ok && r.nodes > 0));
+st = await getState();
+check('状态里有节点数和协议', st.status[ja.id].ok && st.status[ja.id].nodes > 0 && st.status[us.id].protocols.includes('hysteria2'));
+
+console.log('订阅');
+check('至少选一个协议', (await post('sub-add', { name: '小王', protocols: [], servers: null })).status === 400);
+await post('sub-add', { name: '小王', protocols: ['reality-vision'], servers: null });
+await post('sub-add', { name: '我', protocols: null, servers: null });
+await post('sub-add', { name: '只要美国', protocols: null, servers: [us.id] });
+st = await getState();
+const [wang, me, onlyUs] = st.subs;
+check('订阅令牌是 32 位十六进制且各不相同', st.subs.every((s) => /^[0-9a-f]{32}$/.test(s.token)) && new Set(st.subs.map((s) => s.token)).size === 3);
+
+const allLinks = decode(await (await req('/s/' + me.token)).text()).trim().split('\n');
+const totalNodes = st.status[ja.id].nodes + st.status[us.id].nodes;
+check('全部协议的订阅包含两台的所有节点', allLinks.length === totalNodes);
+const names = allLinks.map((l) => decodeURIComponent(l.slice(l.indexOf('#') + 1)));
+check('节点名改成「服务器名_协议」', names.includes('日本_Reality-Vision') && names.includes('美国_Hysteria2') && names.every((n) => /^(日本|美国)_/.test(n)));
+check('链接只改了名字', allLinks.some((l) => l.startsWith('vless://u@b.example.com:443?security=reality&type=tcp#')));
+
+const wangLinks = decode(await (await req('/s/' + wang.token)).text()).trim().split('\n');
+check('只给 Reality 的订阅：每台一个 Reality 节点', wangLinks.length === 2 && wangLinks.every((l) => decodeURIComponent(l).includes('_Reality-Vision')));
+const usLinks = decode(await (await req('/s/' + onlyUs.token)).text()).trim().split('\n');
+check('只给美国的订阅只有美国的节点', usLinks.length === st.status[us.id].nodes && usLinks.every((l) => decodeURIComponent(l).includes('#美国_')));
+
+const mres = await req('/s/' + me.token + '/mihomo');
+const yaml = await mres.text();
+check('mihomo 订阅可以下载，文件名是订阅名', mres.status === 200 && mres.headers.get('Content-Disposition').includes(encodeURIComponent('我') + '.yaml'));
+check('mihomo 节点改了名字', yaml.includes('  - name: "日本_Reality-Vision"') && !yaml.includes('share_'));
+check('mihomo 有节点选择和自动选择组', yaml.includes('  - name: "节点选择"') && yaml.includes('type: url-test') && yaml.includes('  - MATCH,节点选择'));
+check('自动选择组包含所有节点', (yaml.match(/^ {6}- "/gm) || []).length === totalNodes * 2 + 1);
+check('不存在的令牌返回 404', (await req('/s/' + '0'.repeat(32))).status === 404);
+
+console.log('缓存与故障');
+const before = fetches;
+await req('/s/' + me.token);
+check('30 分钟内不重复拉取', fetches === before);
+down.add(ub);
+const r = await (await post('server-refresh', { id: us.id })).json();
+check('美国拉取失败时报告错误', !r.results[0].ok && r.results[0].error);
+const stale = decode(await (await req('/s/' + me.token)).text()).trim().split('\n');
+check('拉取失败时沿用上次的节点', stale.length === totalNodes);
+st = await getState();
+check('状态显示失败原因，节点数保留', !st.status[us.id].ok && st.status[us.id].nodes > 0);
+const f2 = fetches;
+await req('/s/' + me.token);
+check('失败后 5 分钟内不再重试', fetches === f2);
+down.delete(ub);
+
+console.log('修改与删除');
+const oldToken = wang.token;
+await post('sub-token', { id: wang.id });
+st = await getState();
+check('重置地址后旧地址失效、新地址可用', (await req('/s/' + oldToken)).status === 404 && (await req('/s/' + st.subs[0].token)).status === 200);
+await post('sub-update', { id: wang.id, name: '小王', protocols: ['reality-vision', 'hysteria2'], servers: null });
+check('修改协议后生效', decode(await (await req('/s/' + st.subs[0].token)).text()).trim().split('\n').length === 4);
+await post('server-del', { id: us.id });
+st = await getState();
+check('删除服务器后订阅里没有它，只选它的订阅变成没有服务器', st.servers.length === 1 && st.subs[2].servers.length === 0);
+check('没有节点时返回 503（客户端保留原有节点）', (await req('/s/' + st.subs[2].token)).status === 503);
+const preview = await (await req('/admin/api/preview?id=' + me.id, { headers: { Authorization: auth } })).json();
+check('预览列出节点名', preview.nodes.length === st.status[ja.id].nodes && preview.nodes[0].name.startsWith('日本_'));
+
+console.log('\n通过 ' + pass + '，失败 ' + fail);
+process.exit(fail === 0 ? 0 : 1);

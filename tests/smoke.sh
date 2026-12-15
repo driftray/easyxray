@@ -24,7 +24,7 @@ check() {
 }
 cfg() { jq -e "$1" "${C}"; }
 # 第一个通用订阅文件 / mihomo 订阅文件
-sub_plain() { find "${R}/etc/easyxray/subscribe" -type f ! -name '*.yaml' | sort | head -1; }
+sub_plain() { find "${R}/etc/easyxray/subscribe" -type f ! -name '*.yaml' ! -name '*.json' | sort | head -1; }
 sub_yaml() { find "${R}/etc/easyxray/subscribe" -type f -name '*.yaml' | sort | head -1; }
 xray_ok() { XRAY_LOCATION_ASSET=$(dirname "${XRAY}") "${XRAY}" run -test -confdir "${R}/etc/easyxray/xray"; }
 
@@ -63,6 +63,11 @@ check "订阅有 5 条链接" bash -c "[[ \$(base64 -d < ${sub_file} | wc -l) -e
 mihomo_file=${sub_file}.yaml
 check "mihomo 配置有 5 个节点且都在策略组里" bash -c "[[ \$(grep -c '^  - name: \"' ${mihomo_file}) -eq 5 && \$(grep -c '^      - \"' ${mihomo_file}) -eq 5 ]]"
 check "mihomo 的 Reality 节点打开 ML-KEM" bash -c "[[ \$(grep -c 'support-x25519mlkem768: true' ${mihomo_file}) -eq 2 ]]"
+json_file=${sub_file}.json
+check "JSON 订阅有 5 个节点，链接和通用订阅一致" bash -c "jq -e '.format == \"easyxray-nodes\" and .version == 1 and (.nodes | length == 5)' ${json_file} >/dev/null && diff <(jq -r '.nodes[].link' ${json_file}) <(base64 -d < ${sub_file})"
+check "JSON 订阅每个节点有协议、label 和 mihomo 片段" jq -e '[.nodes[] | (.protocol | length > 0) and (.label | test("^[A-Za-z0-9-]+$")) and (.mihomo | startswith("  - name: \"")) and (.label as $l | .name | endswith("_" + $l))] | all' "${json_file}"
+check "JSON 订阅的 mihomo 片段和 mihomo 订阅一致" bash -c "diff <(jq -r '.nodes[].mihomo' ${json_file}) <(sed -n '/^proxies:/,/^proxy-groups:/p' ${mihomo_file} | sed '1d;\$d')"
+check "Nginx 提供 JSON 订阅" grep -q '/json\$" {' "${N}"
 check "Nginx 提供 mihomo 订阅" grep -q 'mihomo_token.yaml' "${N}"
 check "第一个用户是 @xray.fake" bash -c "grep -q '@xray.fake' ${R}/etc/easyxray/state.json"
 
@@ -72,11 +77,12 @@ x user add >/dev/null 2>&1
 check "加两个用户后每个入站 3 个用户" cfg '[.inbounds[] | (.settings.clients // .settings.users) | length] | all(. == 3)'
 check "重复邮箱被拒绝" bash -c "! bash ${HERE}/easyxray user add alice@example.com"
 check "错误邮箱被拒绝" bash -c "! bash ${HERE}/easyxray user add not-an-email"
-check "每个用户一个订阅文件" bash -c "[[ \$(ls ${R}/etc/easyxray/subscribe | grep -vc yaml) -eq 3 ]]"
-check "每个用户一个 mihomo 配置" bash -c "[[ \$(ls ${R}/etc/easyxray/subscribe | grep -c yaml) -eq 3 ]]"
+check "每个用户一个订阅文件" bash -c "[[ \$(ls ${R}/etc/easyxray/subscribe | grep -Evc '\\.(yaml|json)\$') -eq 3 ]]"
+check "每个用户一个 mihomo 配置" bash -c "[[ \$(ls ${R}/etc/easyxray/subscribe | grep -c '\\.yaml\$') -eq 3 ]]"
+check "每个用户一个 JSON 订阅" bash -c "[[ \$(ls ${R}/etc/easyxray/subscribe | grep -c '\\.json\$') -eq 3 ]]"
 x user del alice@example.com >/dev/null 2>&1
 check "删除后配置里没有 alice" bash -c "! grep -q alice ${C}"
-check "删除后订阅文件剩 2 个" bash -c "[[ \$(ls ${R}/etc/easyxray/subscribe | wc -l) -eq 4 ]]"
+check "删除后订阅文件剩 2 个" bash -c "[[ \$(ls ${R}/etc/easyxray/subscribe | wc -l) -eq 6 ]]"
 
 echo "分流"
 x route add direct "geosite:cn,Example.COM,1.2.3.0/24,geoip:cn" >/dev/null 2>&1

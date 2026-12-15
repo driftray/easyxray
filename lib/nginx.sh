@@ -1,6 +1,7 @@
 # shellcheck shell=bash
 # Nginx：80 端口（证书验证 + 跳转 HTTPS）、Reality 回落站点（127.0.0.1:31305，TLS）、Vision 回落站点（127.0.0.1:31306 HTTP/1.1，31308 HTTP/2）
-# 订阅文件也由 Reality 回落站点提供：https://域名/s/<用户令牌>，mihomo 配置在 https://域名/s/<用户令牌>/mihomo。
+# 订阅文件也由 Reality 回落站点提供：https://域名/s/<用户令牌>，mihomo 配置在 https://域名/s/<用户令牌>/mihomo，
+# 给合并订阅用的 JSON 在 https://域名/s/<用户令牌>/json。
 # 关闭 Reality-Vision 后，Nginx 直接在 443 提供同样的站点和订阅，订阅地址不变
 
 # nginx 1.25.1 起用 "http2 on;"，更早的版本写在 listen 里
@@ -56,6 +57,11 @@ nginx_sub_locations() {
         add_header Cache-Control "no-store" always;
         add_header Content-Disposition 'attachment; filename="easyxray.yaml"' always;
         alias ${EZ_SUB}/\$mihomo_token.yaml;
+    }
+    location ~ "^/s/(?<json_token>[0-9a-f]{32})/json\$" {
+        default_type 'application/json; charset=utf-8';
+        add_header Cache-Control "no-store" always;
+        alias ${EZ_SUB}/\$json_token.json;
     }
 EOF
 }

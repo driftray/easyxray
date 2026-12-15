@@ -95,6 +95,22 @@ rules:
 EOF
 }
 
+# 一个用户的 JSON 订阅，给合并订阅等程序读取：每个节点带协议、显示名、分享链接和 mihomo 配置片段。
+# label 是节点名里协议的部分（节点名 = 用户名_label），合并时可以换成「服务器名_label」
+user_json() {
+    local uuid=$1 email=$2 p link mihomo name nodes='[]'
+    while read -r p; do
+        [[ -z "${p}" ]] && continue
+        link=$(proto_call "${p}" link "${uuid}" "${email}")
+        mihomo=$(proto_call "${p}" mihomo "${uuid}" "${email}")
+        name=$(urldecode_name "${link}")
+        nodes=$(jq -c --arg p "${p}" --arg t "$(proto_call "${p}" title)" --arg n "${name}" \
+            --arg l "${name#"${email%@*}_"}" --arg link "${link}" --arg m "${mihomo}" \
+            '. + [{protocol: $p, title: $t, name: $n, label: $l, link: $link, mihomo: $m}]' <<<"${nodes}")
+    done < <(enabled_protocols)
+    jq -n --arg v "${EZ_VERSION}" --argjson nodes "${nodes}" '{format: "easyxray-nodes", version: 1, generator: ("easyxray " + $v), nodes: $nodes}'
+}
+
 # 生成订阅文件：每个用户一个，文件名是该用户的随机令牌，内容为 base64 编码的链接列表
 render_subscriptions() {
     local outdir=$1 uuid email token
@@ -103,5 +119,6 @@ render_subscriptions() {
         [[ -z "${token}" ]] && continue
         user_links "${uuid}" "${email}" | base64 | tr -d '\n' >"${outdir}/${token}"
         user_mihomo "${uuid}" "${email}" >"${outdir}/${token}.yaml"
+        user_json "${uuid}" "${email}" >"${outdir}/${token}.json"
     done < <(jq -r '.users[] | [.uuid, .email, .subToken] | @tsv' "${EZ_STATE}")
 }
