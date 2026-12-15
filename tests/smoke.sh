@@ -153,6 +153,9 @@ check "打开混淆后配置有效" xray_ok
 jq 'del(.protocols.hysteria2.obfs)' "${S}" >"${R}/s.tmp" && cat "${R}/s.tmp" >"${S}"
 x apply >/dev/null 2>&1
 check "旧版本状态文件（有混淆密码、没有 obfs）升级后保持混淆" hy '.streamSettings.finalmask.udp[0].type == "salamander"'
+opw=$(jq -r .protocols.hysteria2.obfsPassword "${S}")
+x rekey hysteria2 >/dev/null 2>&1
+check "旧版本状态文件更换密钥后保持混淆，密码已更换" hy ".streamSettings.finalmask.udp[0] | .type == \"salamander\" and .settings.password != \"${opw}\""
 x protocol set hysteria2 obfs off >/dev/null 2>&1
 check "关闭混淆" hy '.streamSettings | has("finalmask") | not'
 hport=$(jq -r .protocols.hysteria2.port "${S}")

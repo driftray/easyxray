@@ -138,6 +138,8 @@ proto_rekey_state() {
     declare -F "${fn}" >/dev/null || return 0
     # 从没开启过的协议没有密钥，不用处理
     [[ -n "$(proto_get "${p}" .port)" ]] || return 0
+    # 先补全旧版本没有记录的设置：Hysteria2 的混淆开关靠有没有混淆密码判断，直接删掉密码会变成关闭
+    proto_call "${p}" init
     for f in $("${fn}"); do
         state_update 'del(.protocols[$p][$f])' --arg p "${p}" --arg f "${f}"
     done
