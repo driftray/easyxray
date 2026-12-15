@@ -61,7 +61,8 @@ sub_file=$(sub_plain)
 check "订阅链接不含 fp" bash -c "! base64 -d < ${sub_file} | grep -q 'fp='"
 check "订阅有 5 条链接" bash -c "[[ \$(base64 -d < ${sub_file} | wc -l) -eq 5 ]]"
 mihomo_file=${sub_file}.yaml
-check "mihomo 配置有 5 个节点且都在策略组里" bash -c "[[ \$(grep -c '^  - name: \"' ${mihomo_file}) -eq 5 && \$(grep -c '^      - \"' ${mihomo_file}) -eq 5 ]]"
+check "mihomo 配置有 5 个节点且都在三个策略组里" bash -c "[[ \$(grep -c '^  - name: \"' ${mihomo_file}) -eq 5 && \$(grep -c '^      - \"' ${mihomo_file}) -eq 15 ]]"
+check "mihomo 有自动选择和故障切换，默认自动选择" bash -c "grep -A3 '^  - name: easyxray' ${mihomo_file} | tail -1 | grep -q -- '- 自动选择' && grep -A1 '^  - name: 自动选择' ${mihomo_file} | grep -q 'type: url-test' && grep -A1 '^  - name: 故障切换' ${mihomo_file} | grep -q 'type: fallback'"
 check "mihomo 的 Reality 节点打开 ML-KEM" bash -c "[[ \$(grep -c 'support-x25519mlkem768: true' ${mihomo_file}) -eq 2 ]]"
 json_file=${sub_file}.json
 check "JSON 订阅有 5 个节点，链接和通用订阅一致" bash -c "jq -e '.format == \"easyxray-nodes\" and .version == 1 and (.nodes | length == 5)' ${json_file} >/dev/null && diff <(jq -r '.nodes[].link' ${json_file}) <(base64 -d < ${sub_file})"

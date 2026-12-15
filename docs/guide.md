@@ -229,6 +229,12 @@ sudo ezx sub
 | v2rayN | Windows、macOS、Linux | [GitHub](https://github.com/2dust/v2rayN/releases) | 使用默认设置 |
 | FlClash | Windows、macOS、Linux、Android | [GitHub](https://github.com/chen08209/FlClash/releases) | 导入 mihomo 订阅地址。macOS 首次打开如果提示无法验证，在「系统设置 → 隐私与安全性」中选择「仍要打开」 |
 
+mihomo 订阅里的 `easyxray` 策略组可以选：
+
+- **自动选择**（默认）：每 5 分钟测试一次，用延迟最低的节点
+- **故障切换**：按节点顺序用第一个能连上的，不会因为延迟变化而更换
+- 任意一个节点：固定用它
+
 其他 mihomo 内核的客户端（如 Clash Verge）也使用专用的 mihomo 订阅地址，配置已包含连接 Reality 需要的设置，mihomo v1.19.33 上 5 个协议均已测试通过。
 
 sing-box 内核的客户端（如 Hiddify、Karing）目前还不支持 Xray 26.9.8 起 Reality 要求的 X25519MLKEM768（[SagerNet/sing-box#4520](https://github.com/SagerNet/sing-box/issues/4520)），sing-box v1.14.4 实测无法连接 Reality-Vision，Reality-XHTTP 依赖同样的握手，可以改用 Hysteria2、XHTTP-TLS 或 VLESS-TLS-Vision。

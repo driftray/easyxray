@@ -311,24 +311,26 @@ async function subscription(env, token, mihomo) {
   });
 }
 
+// 策略组：自动选择（延迟最低）、故障切换（按服务器顺序用第一个能连上的）、每台服务器各一个自动选择
 function mihomoConfig(nodes) {
-  const names = nodes.map((n) => '      - ' + JSON.stringify(n.name)).join('\n');
+  const items = (list) => list.map((name) => '      - ' + JSON.stringify(name)).join('\n');
+  const group = (name, type, list) =>
+    ['  - name: ' + JSON.stringify(name), '    type: ' + type]
+      .concat(type === 'select' ? [] : ['    url: ' + TEST_URL, '    interval: 300'])
+      .concat(type === 'url-test' ? ['    tolerance: 50'] : [])
+      .concat(['    proxies:', items(list)])
+      .join('\n');
+  const all = nodes.map((n) => n.name);
+  const servers = [...new Set(nodes.map((n) => n.server))];
+  const perServer = servers.length > 1 ? servers.map((s) => [s + '_自动选择', nodes.filter((n) => n.server === s).map((n) => n.name)]) : [];
   return [
     'proxies:',
     nodes.map((n) => n.mihomo).join('\n'),
     'proxy-groups:',
-    '  - name: "节点选择"',
-    '    type: select',
-    '    proxies:',
-    '      - "自动选择"',
-    names,
-    '  - name: "自动选择"',
-    '    type: url-test',
-    '    url: ' + TEST_URL,
-    '    interval: 300',
-    '    tolerance: 50',
-    '    proxies:',
-    names,
+    group('节点选择', 'select', ['自动选择', '故障切换', ...perServer.map((g) => g[0]), ...all]),
+    group('自动选择', 'url-test', all),
+    group('故障切换', 'fallback', all),
+    ...perServer.map((g) => group(g[0], 'url-test', g[1])),
     'rules:',
     '  - MATCH,节点选择',
     '',
@@ -416,6 +418,13 @@ async function mutate(env, cfg, action, b) {
         s.name = name;
         s.url = target;
       }
+      await saveConfig(env, cfg);
+      return { ok: true };
+    }
+    case 'server-up': {
+      const i = serverIds.indexOf(b.id);
+      if (i < 0) return { error: '没有这台服务器' };
+      if (i > 0) cfg.servers.splice(i - 1, 0, cfg.servers.splice(i, 1)[0]);
       await saveConfig(env, cfg);
       return { ok: true };
     }
@@ -638,6 +647,7 @@ function render() {
         el('div', { class: 'grow' }, el('div', { class: 'name' }, s.name), el('code', { class: 'dim' }, maskUrl(s.url)), el('div', {}, info,
           st && st.protocols && st.protocols.length ? el('span', { class: 'dim' }, ' · ' + st.protocols.map(protoTitle).join('、')) : null),
           mon ? el('div', { class: 'bad' }, '检查发现问题：' + mon.reason + '（' + ago(mon.since) + '开始）') : null),
+        s !== S.servers[0] ? el('button', { title: '排在前面的服务器，故障切换时优先使用', onclick: async () => { await call('server-up', { id: s.id }); await load(); } }, '上移') : null,
         el('button', { onclick: () => editServer(s) }, '修改'),
         el('button', { onclick: async () => { await call('server-refresh', { id: s.id }); await load(); toast('已刷新'); } }, '刷新'),
         el('button', { class: 'danger', onclick: async () => { if (confirm('删除服务器「' + s.name + '」？订阅里将不再有它的节点')) { await call('server-del', { id: s.id }); await load(); } } }, '删除'))));

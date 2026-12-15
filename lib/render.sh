@@ -65,6 +65,9 @@ xray_config_json() {
         '{log: $log, inbounds: $inbounds, outbounds: $outbounds, routing: $routing}'
 }
 
+# mihomo 策略组测试节点用的地址
+EZ_TEST_URL=https://www.gstatic.com/generate_204
+
 # 一个用户的全部分享链接
 user_links() {
     local uuid=$1 email=$2 p
@@ -74,7 +77,8 @@ user_links() {
     done < <(enabled_protocols)
 }
 
-# 一个用户的 mihomo 配置：所有节点放进一个手动选择的策略组，其余流量规则由客户端决定
+# 一个用户的 mihomo 配置：默认自动选择延迟最低的节点，也可以改成故障切换（按顺序用第一个能连上的）或手动选节点。
+# 其余流量规则由客户端决定
 user_mihomo() {
     local uuid=$1 email=$2 p proxies group
     proxies=$(while read -r p; do
@@ -88,6 +92,21 @@ ${proxies}
 proxy-groups:
   - name: easyxray
     type: select
+    proxies:
+      - 自动选择
+      - 故障切换
+${group}
+  - name: 自动选择
+    type: url-test
+    url: ${EZ_TEST_URL}
+    interval: 300
+    tolerance: 50
+    proxies:
+${group}
+  - name: 故障切换
+    type: fallback
+    url: ${EZ_TEST_URL}
+    interval: 300
     proxies:
 ${group}
 rules:

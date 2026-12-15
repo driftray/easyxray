@@ -150,7 +150,17 @@ const yaml = await mres.text();
 check('mihomo 订阅可以下载，文件名是订阅名', mres.status === 200 && mres.headers.get('Content-Disposition').includes(encodeURIComponent('我') + '.yaml'));
 check('mihomo 节点改了名字', yaml.includes('  - name: "日本_Reality-Vision"') && !yaml.includes('share_'));
 check('mihomo 有节点选择和自动选择组', yaml.includes('  - name: "节点选择"') && yaml.includes('type: url-test') && yaml.includes('  - MATCH,节点选择'));
-check('自动选择组包含所有节点', (yaml.match(/^ {6}- "/gm) || []).length === totalNodes * 2 + 1);
+const groups = Object.fromEntries(
+  yaml.slice(yaml.indexOf('proxy-groups:')).split(/^  - name: /m).slice(1).map((g) => [JSON.parse(g.split('\n')[0]), (g.match(/^ {6}- (".*")$/gm) || []).map((x) => JSON.parse(x.trim().slice(2)))]),
+);
+check('自动选择和故障切换包含所有节点', groups['自动选择'].length === totalNodes && groups['故障切换'].length === totalNodes && yaml.includes('type: fallback'));
+check('每台服务器一个自动选择组', groups['日本_自动选择'].every((n) => n.startsWith('日本_')) && groups['美国_自动选择'].length === st.status[us.id].nodes);
+check('节点选择默认自动选择，可以选各个组和所有节点', groups['节点选择'][0] === '自动选择' && groups['节点选择'].length === totalNodes + 4 && groups['节点选择'].every((n) => groups[n] || yaml.includes('  - name: ' + JSON.stringify(n))));
+check('故障切换按服务器顺序', groups['故障切换'][0].startsWith('日本_') && groups['故障切换'].at(-1).startsWith('美国_'));
+check('只有一台服务器时不加服务器组', !(await (await req('/s/' + onlyUs.token + '/mihomo')).text()).includes('美国_自动选择'));
+await post('server-up', { id: us.id });
+check('上移服务器后顺序改变', (await getState()).servers[0].id === us.id);
+await post('server-up', { id: ja.id });
 check('不存在的令牌返回 404', (await req('/s/' + '0'.repeat(32))).status === 404);
 
 console.log('缓存与故障');
