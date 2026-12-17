@@ -23,11 +23,11 @@ outbounds_json() {
     ' "${EZ_STATE}"
 }
 
-# 分流：QUIC 屏蔽（开启时排在最前）→ 用户规则（按添加顺序）；指向不存在出口的规则不生成
+# 分流：BT、QUIC 屏蔽（开启时排在最前）→ 用户规则（按 EZ_RULE_ORDER 的顺序）；指向不存在出口的规则不生成
 routing_json() {
     jq -c '
         (["direct", "block"] + ((.outbounds // {}) | keys)) as $outs |
-        ([.routing.rules[]? | select(.outbound as $o | $outs | index($o))]) as $rules |
+        ([.routing.rules[]? | select(.outbound as $o | $outs | index($o))] | '"${EZ_RULE_ORDER}"') as $rules |
         {
             domainStrategy: (if any($rules[]; (.ips // []) | length > 0) then "IPIfNonMatch" else "AsIs" end),
             rules: (

@@ -90,8 +90,11 @@ route_del_state() {
         --arg o "${outbound}" --argjson v "$(printf '%s\n' "${values[@]}" | jq -R . | jq -sc 'map(select(. != ""))')"
 }
 
+# 规则的生效顺序：屏蔽 → 直连 → WARP，与添加的先后无关，这样直连和屏蔽可以给 WARP 规则开例外（jq 片段，输入为规则数组）
+EZ_RULE_ORDER='sort_by(.outbound as $o | ["block", "direct"] | index($o) // 2)'
+
 route_list() {
-    jq -r '.routing.rules[]? | "\(.outbound):\n  " + (((.domains // []) + (.ips // [])) | join("\n  "))' "${EZ_STATE}"
+    jq -r '(.routing.rules // []) | '"${EZ_RULE_ORDER}"' | .[] | "\(.outbound):\n  " + (((.domains // []) + (.ips // [])) | join("\n  "))' "${EZ_STATE}"
     printf 'QUIC 屏蔽：%s\n' "$([[ "$(state_get '.routing.blockQUIC')" == "true" ]] && echo 开启 || echo 关闭)"
     printf 'BT 屏蔽：%s\n' "$(bt_blocked && echo 开启 || echo 关闭)"
 }

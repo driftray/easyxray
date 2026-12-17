@@ -107,6 +107,13 @@ jq '.outbounds["warp-ipv4"].addressV6 = "" | .outbounds["warp-ipv4"].preferIPv6 
 check "WARP 没有 IPv6 地址时拒绝 warp ipv6 on" bash -c "! bash ${HERE}/easyxray warp ipv6 on"
 x apply >/dev/null 2>&1
 check "没有 IPv6 地址时即使 preferIPv6 也只用 IPv4" cfg "${W} | .address == [\"172.16.0.2/32\"] and (has(\"noKernelTun\") | not)"
+jq '.routing.rules = []' "${SF}" >"${SF}.tmp" && cp "${SF}" "${SF}.rules" && mv "${SF}.tmp" "${SF}"
+x route add warp-ipv4 geosite:cn,geoip:cn >/dev/null 2>&1
+x route add direct direct.example.cn >/dev/null 2>&1
+x route add block block.example.cn >/dev/null 2>&1
+check "规则顺序固定为屏蔽、直连、WARP，与添加顺序无关" cfg '[.routing.rules[] | select(.domain or .ip) | .outboundTag] == ["block", "direct", "warp-ipv4", "warp-ipv4"]'
+check "route list 按生效顺序显示" bash -c "bash ${HERE}/easyxray route list | grep -E '^(block|direct|warp-ipv4):' | xargs | grep -qx 'block: direct: warp-ipv4:'"
+mv "${SF}.rules" "${SF}"
 jq 'del(.outbounds["warp-ipv4"])' "${SF}" >"${SF}.tmp" && mv "${SF}.tmp" "${SF}"
 x apply >/dev/null 2>&1
 check "无法识别的规则被拒绝" bash -c "! bash ${HERE}/easyxray route add direct 'not a domain'"
