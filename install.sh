@@ -8,8 +8,9 @@
 # 非交互式安装（全程不提问）：
 #   bash install.sh --domain box.example.com [--full] [--protocols a,b] [--port-range 8000-8100] [--email 邮箱]
 #   bash install.sh --no-domain [--target 伪装域名]     没有域名时：只装 Reality，借用第三方网站伪装
+#   bash install.sh --domain box.example.com --worker https://sub.example.com 密钥     安装后接入 Worker
 #   curl -fsSL https://raw.githubusercontent.com/driftray/easyxray/main/install.sh | bash -s -- --domain box.example.com
-# 安装指定版本：加上 --version v0.9.3
+# 安装指定版本：加上 --version v1.0.0
 # SPDX-License-Identifier: GPL-3.0
 set -o pipefail
 
@@ -33,7 +34,7 @@ while (($#)); do
     case "$1" in
     --version) version=${2#v}; shift ;;
     --no-domain) nodomain=1; args+=("$1") ;;
-    -h | --help) sed -n '2,12p' "$0" 2>/dev/null | sed 's/^# \{0,1\}//'; exit 0 ;;
+    -h | --help) sed -n '2,13p' "$0" 2>/dev/null | sed 's/^# \{0,1\}//'; exit 0 ;;
     *) args+=("$1") ;;
     esac
     shift
@@ -56,6 +57,10 @@ latest_release() {
 # ---------- 已经安装：进入菜单 ----------
 
 if installed && [[ -x "${HOME_DIR}/easyxray" ]]; then
+    # 已经安装时只需要接入，或者继续上次没有完成的接入
+    for i in "${!args[@]}"; do
+        [[ "${args[$i]}" == --worker ]] && exec "${HOME_DIR}/easyxray" worker join "${args[$((i + 1))]:-}" "${args[$((i + 2))]:-}"
+    done
     if ((${#args[@]} > 0)); then
         printf 'easyxray 已经安装，不再重复安装。管理请运行 ezx，查看命令：ezx help\n'
         exit 0

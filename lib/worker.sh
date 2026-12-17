@@ -7,7 +7,7 @@
 #   升级：在管理页面点「升级」后，同步时会收到一个编号，随后运行 ezx update 并上报结果。
 #         Worker 只能让它升级到官方仓库的最新版本，不能指定版本、下载地址或命令；可以用 ezx worker upgrade off 关闭
 #   共用账户：早期版本的共用订阅用的是本机的一个普通用户，Worker 用它的订阅令牌指明是哪一个，只多统计它的用量
-#   只增删带 managed 标记的用户，本机自己建的用户不动。状态在 .worker（url、key、wakeToken、upgrade、shared）
+#   只增删带 managed 标记的用户，本机自己建的用户不动。名单为空、本机也没有用户时，用一个临时用户占位。状态在 .worker（url、key、wakeToken、upgrade、shared）
 
 # 唤醒日志由 Nginx 主进程（root）打开，放在只有 root 能写的目录，不放在 Xray 服务用户的日志目录
 EZ_WAKE=${EZ_ETC}/wake
@@ -309,7 +309,7 @@ worker_users_state() {
         user_add_state "${email}" >/dev/null
         state_update '(.users[] | select(.email == $e)).managed = true' --arg e "${email}"
     done < <(jq -r '.[]' <<<"${want}")
-    [[ "$(jq '.users | length' "${EZ_STATE}")" -gt 0 ]] || die "至少要保留一个用户，请先在这台服务器上添加一个自己的用户"
+    user_placeholder_state
 }
 
 worker_status_save() {
@@ -382,16 +382,44 @@ worker_join_state() {
 
 # 退出后，Worker 添加的用户变成本机用户，不会失效
 worker_leave_state() {
-    state_update 'del(.worker) | .users |= map(del(.managed))'
+    state_update 'del(.worker) | .users |= map(del(.managed, .placeholder))'
+}
+
+worker_check_args() {
+    # 测试时允许本机的 http 地址
+    [[ "${1%/}" =~ ^https://[A-Za-z0-9.-]+(:[0-9]+)?$ ]] || { no_system && [[ "${1%/}" =~ ^http://127\.0\.0\.1:[0-9]+$ ]]; } ||
+        die "Worker 地址格式应为 https://域名"
+    [[ "${2:-}" =~ ^[0-9a-f]{64}$ ]] || die "密钥格式不正确，请从 Worker 管理页面复制完整的命令"
+}
+
+# 接入前就有的本机用户。共用订阅正在使用的不算
+worker_local_users() {
+    jq -r '.worker.shared as $s | .users[] | select((.managed or .placeholder or ($s and .subToken == $s)) | not) | .email' "${EZ_STATE}"
+}
+
+worker_local_del_state() {
+    state_update '.users |= map(select(.managed or (.email as $e | $del | index($e) | not)))' --argjson del "$1"
+}
+
+# 已经有 Worker 的用户时，询问是否删除本机用户。默认保留，没有终端时只提示
+worker_offer_cleanup() {
+    local list
+    jq -e 'any(.users[]; .managed)' "${EZ_STATE}" >/dev/null || return 0
+    list=$(worker_local_users)
+    [[ -n "${list}" ]] || return 0
+    info "这台服务器上还有本机用户，不在管理页面中显示：$(paste -sd' ' - <<<"${list}")"
+    if [[ -t 0 ]] && confirm "没有设备在用时可以删除，删除后它们的节点和订阅地址失效。是否删除"; then
+        apply_change worker_local_del_state "$(jq -Rsc 'split("\n") | map(select(. != ""))' <<<"${list}")" && ok "已删除本机用户"
+    else
+        info "已保留。以后可以用 ezx user del 邮箱 删除"
+    fi
 }
 
 worker_join() {
-    local url=${1%/} key=${2:-}
+    local url=${1%/} key=${2:-} first=''
     no_domain && die "无域名模式不能接入 Worker"
-    # 测试时允许本机的 http 地址
-    [[ "${url}" =~ ^https://[A-Za-z0-9.-]+(:[0-9]+)?$ ]] || { no_system && [[ "${url}" =~ ^http://127\.0\.0\.1:[0-9]+$ ]]; } ||
-        die "Worker 地址格式应为 https://域名"
-    [[ "${key}" =~ ^[0-9a-f]{64}$ ]] || die "密钥格式不正确，请从 Worker 管理页面复制完整的命令"
+    worker_check_args "${url}" "${key}"
+    worker_joined || first=1
     # 先确认地址和密钥可用，再修改配置
     worker_request /agent/ping '' "${url}" "${key}" >/dev/null || return 1
     # 已经接入过时（例如更换了密钥）直接换成新的地址和密钥
@@ -399,6 +427,7 @@ worker_join() {
     worker_units
     worker_sync || { warn "已接入，但第一次同步没有成功，会自动重试"; return 1; }
     ok "已接入 ${url}，之后在 Worker 的管理页面添加和删除用户"
+    [[ -z "${first}" ]] || worker_offer_cleanup
 }
 
 worker_leave() {

@@ -578,6 +578,59 @@ console.log('从管理页面升级');
   check('通知后才关闭的，算失败并说明原因', (await sync(2, { allowed: false })).upgrade === undefined && (await ust()).agents[ids[2]].upgradeError.includes('不允许'));
 }
 
+console.log('全部服务器与添加服务器时选择用户');
+{
+  const aenv = { DB: new MemD1(), ADMIN_PASSWORD: 'pw', TEST_CONNECT };
+  // 1.0 建的数据库：用户表没有 all_servers
+  aenv.DB.sql.exec("CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT NOT NULL); INSERT INTO settings VALUES ('schema', '1'); CREATE TABLE users (id TEXT PRIMARY KEY, name TEXT NOT NULL UNIQUE, note TEXT NOT NULL, token TEXT NOT NULL UNIQUE, enabled INTEGER NOT NULL, protocols TEXT, expires_at INTEGER, reminded TEXT NOT NULL DEFAULT '', created_at INTEGER NOT NULL); INSERT INTO users VALUES ('old1', 'olduser', '', 'tok', 1, NULL, NULL, '', 1)");
+  const actx = { waitUntil: (p) => background.push(p) };
+  const areq = (path, opts) => worker.fetch(new Request(ORIGIN + path, opts), aenv, actx);
+  const apost = (action, body) => areq('/admin/api/' + action, { method: 'POST', headers: { Authorization: 'Basic ' + btoa('admin:pw'), 'X-Requested-With': 'easyxray' }, body: JSON.stringify(body) });
+  const ast = async () => (await areq('/admin/api/state', { headers: { Authorization: 'Basic ' + btoa('admin:pw') } })).json();
+  const u = async (name) => (await ast()).users.find((x) => x.name === name);
+  const join = async (id, host) => {
+    const { key } = await (await apost('agent-key', { id })).json();
+    const sync = async (users) => (await areq('/agent/sync', { method: 'POST', headers: { Authorization: 'Bearer ' + key }, body: JSON.stringify({ version: '1.1.0', wake: 'https://' + host + '.example.com/s/' + 'a'.repeat(32) + '/wake', users: users.map((n) => ({ email: n + '@xray.fake', nodes: sampleNodes(n, host + '.example.com').nodes })) }) })).json();
+    return sync;
+  };
+  const [first] = await Promise.all([ast(), ast()]);
+  check('1.0 的数据库自动升级，原有用户保留且不是「全部服务器」', first.users.length === 1 && first.users[0].all === false);
+  check('升级只做一次', aenv.DB.sql.prepare("SELECT value FROM settings WHERE key = 'schema'").get().value === '2');
+  const s1 = (await (await apost('server-add', { name: 'A' })).json()).id;
+  const syncA = await join(s1, 'a');
+  await syncA([]);
+  await apost('user-add', { name: 'alice', all: true });
+  await apost('user-add', { name: 'bob', servers: [s1] });
+  await apost('user-add', { name: 'carol', servers: [s1] });
+  check('「全部服务器」的用户包含现有的服务器', (await u('alice')).all && (await u('alice')).servers.join() === s1 && !(await u('bob')).all);
+  const bob = (await u('bob')).id;
+  const s2 = (await (await apost('server-add', { name: 'B', users: [bob, 'nobody'] })).json()).id;
+  check('添加服务器时：「全部服务器」的用户自动加上，其他用户按选择', (await u('alice')).servers.length === 2 && (await u('bob')).servers.length === 2 && (await u('carol')).servers.length === 1);
+  const syncB = await join(s2, 'b');
+  await apost('user-update', { id: bob, servers: [s1, s2] });
+  check('服务器接入前修改用户，不会丢掉已选的服务器', (await u('bob')).servers.length === 2);
+  check('新服务器第一次同步就拿到这些用户', (await syncB([])).users.join() === 'alice@xray.fake,bob@xray.fake');
+  const s3 = (await (await apost('server-add', { name: 'C' })).json()).id;
+  check('没有指定用户时只加「全部服务器」的用户', (await u('alice')).servers.length === 3 && (await u('bob')).servers.length === 2);
+  await syncA(['alice', 'bob', 'carol']);
+  await syncB(['alice', 'bob']);
+  await Promise.all(background);
+  woken.length = 0;
+  await apost('server-update', { id: s1, name: 'A', users: [bob] });
+  await Promise.all(background);
+  check('修改服务器的用户：删掉取消的，保留「全部服务器」的，并通知服务器', (await syncA(['alice', 'bob', 'carol'])).users.join() === 'alice@xray.fake,bob@xray.fake' && woken.length === 1 && woken[0].startsWith('https://a.'));
+  woken.length = 0;
+  await apost('server-update', { id: s1, name: 'A2' });
+  await Promise.all(background);
+  check('只改名称时用户不变，也不通知', (await u('bob')).servers.length === 2 && woken.length === 0);
+  await apost('user-update', { id: (await u('alice')).id, all: false, servers: [s1] });
+  check('取消「全部服务器」后只留选中的', !(await u('alice')).all && (await u('alice')).servers.join() === s1);
+  await apost('user-update', { id: (await u('carol')).id, all: true });
+  check('改为「全部服务器」后包含每一台', (await u('carol')).all && (await u('carol')).servers.length === 3);
+  await apost('server-del', { id: s3 });
+  check('删除服务器后不再包含它', (await u('carol')).servers.length === 2);
+}
+
 console.log('Cloudflare Access 登录');
 {
   const alg = { name: 'RSASSA-PKCS1-v1_5', modulusLength: 2048, publicExponent: new Uint8Array([1, 0, 1]), hash: 'SHA-256' };

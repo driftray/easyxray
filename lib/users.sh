@@ -10,6 +10,8 @@ user_exists() {
 # 由 Worker 管理的用户（见 lib/worker.sh）
 user_managed() { [[ "$(jq -r --arg e "$1" '.users[] | select(.email == $e) | .managed // false' "${EZ_STATE}")" == "true" ]]; }
 
+user_is_placeholder() { [[ "$(jq -r --arg e "$1" '.users[] | select(.email == $e) | .placeholder // false' "${EZ_STATE}")" == "true" ]]; }
+
 # 不填邮箱时生成 8 位随机前缀 @xray.fake，保证不重复
 new_fake_email() {
     local email
@@ -39,6 +41,15 @@ user_del_state() {
     state_update 'del(.users[] | select(.email == $e))' --arg e "${email}"
 }
 
+# 配置里至少要有一个用户：没有时加一个带 placeholder 标记的临时用户，有了其他用户就删除
+user_placeholder_state() {
+    local email
+    state_update 'if any(.users[]; .placeholder | not) then .users |= map(select(.placeholder | not)) else . end'
+    [[ "$(jq '.users | length' "${EZ_STATE}")" -eq 0 ]] || return 0
+    email=$(user_add_state '')
+    state_update '(.users[] | select(.email == $e)).placeholder = true' --arg e "${email}"
+}
+
 user_list() {
-    jq -r '.users[] | "\(.email)\t\(.uuid)" + (if .managed then "\tWorker" else "" end)' "${EZ_STATE}" | column -t -s $'\t'
+    jq -r '.users[] | "\(.email)\t\(.uuid)" + (if .managed then "\tWorker" elif .placeholder then "\t临时" else "" end)' "${EZ_STATE}" | column -t -s $'\t'
 }

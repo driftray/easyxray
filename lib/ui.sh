@@ -79,7 +79,7 @@ ui_dashboard() {
     else
         svc="${C_RED}● Xray $(xray_installed_version) 未运行${C_RESET}"
     fi
-    users=$(jq '.users | length' "${EZ_STATE}")
+    users=$(jq '[.users[] | select(.placeholder | not)] | length' "${EZ_STATE}")
     if [[ -n "$(state_get '.outbounds["warp-ipv4"].privateKey')" ]]; then
         warp="$(ui_status_dot on) WARP 已开启"
     else

@@ -26,7 +26,7 @@ cfg() { jq -e "$1" "${C}"; }
 # 第一个通用订阅文件 / mihomo 订阅文件
 sub_plain() { find "${R}/etc/easyxray/subscribe" -type f ! -name '*.yaml' ! -name '*.json' | sort | head -1; }
 sub_yaml() { find "${R}/etc/easyxray/subscribe" -type f -name '*.yaml' | sort | head -1; }
-xray_ok() { XRAY_LOCATION_ASSET=$(dirname "${XRAY}") "${XRAY}" run -test -confdir "${R}/etc/easyxray/xray"; }
+xray_ok() { XRAY_LOCATION_ASSET=$(dirname "${XRAY}") "${XRAY}" run -test -confdir "${R}/etc/easyxray/xray" </dev/null; }
 
 mkdir -p "${R}/etc/easyxray/tls"
 openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -days 30 -subj "/CN=test.example.com" \
@@ -401,6 +401,42 @@ if command -v node >/dev/null 2>&1 && node -e 'require("node:sqlite")' 2>/dev/nu
     x worker leave >/dev/null 2>&1
     check "退出后用户变成本机用户，配置恢复原样" bash -c "jq -e '.worker == null and all(.users[]; .managed | not) and any(.users[]; .email == \"wang@xray.fake\")' ${S} && ! grep -q easyxray_wake ${R}/etc/nginx/conf.d/easyxray.conf && ! grep -q '\"api\"' ${C}"
     unset EZ_TEST_STATS
+    # 本机没有自己的用户时，用临时用户占位
+    wipe() {
+        x uninstall --purge >/dev/null 2>&1 <<<"y"
+        mkdir -p "${R}/etc/easyxray/tls"
+        cp "${R}/cert.crt" "${R}/etc/easyxray/tls/test.example.com.crt"
+        cp "${R}/cert.key" "${R}/etc/easyxray/tls/test.example.com.key"
+    }
+    cat "${R}/worker.before" >"${S}"
+    for n in $(wstate -r '.users[].id'); do adm user-del "{\"id\":\"${n}\"}" >/dev/null; done
+    x worker join "${W}" "$(adm agent-key "{\"id\":\"${sid}\"}" | jq -r .key)" >/dev/null 2>&1
+    adm user-add '{"name":"alice","all":true}' >/dev/null
+    x worker sync >/dev/null 2>&1
+    locals() { (export EZ_ETC="${R}/etc/easyxray"; source "${HERE}/lib/common.sh"; source "${HERE}/lib/worker.sh"; EZ_STATE="${S}"; worker_local_users); }
+    check "能列出本机用户" test "$(locals)" == "$(jq -r '[.users[] | select(.managed | not) | .email] | join("\n")' "${S}")"
+    x worker leave >/dev/null 2>&1
+    wipe
+    nkey() { adm agent-key "{\"id\":\"${sid}\"}" | jq -r .key; }
+    check "安装时密钥不对则停止，不留下已安装的状态" bash -c "! bash ${HERE}/easyxray install --domain test.example.com --worker ${W} $(printf '%064d' 0) && ! jq -e '.system.installed == true' ${S}"
+    check "无域名安装不能接入 Worker" bash -c "! bash ${HERE}/easyxray install --no-domain --target www.example.com --address 192.0.2.10 --worker ${W} $(printf '%064d' 0)"
+    check "--worker 缺少密钥时拒绝" bash -c "! bash ${HERE}/easyxray install --domain test.example.com --worker ${W} && ! bash ${HERE}/easyxray install --domain test.example.com --worker"
+    check "安装并接入：只有 Worker 的用户" bash -c "bash ${HERE}/easyxray install --domain test.example.com --worker ${W} $(nkey) >${R}/inst.log 2>&1 && jq -e '[.users[].email] == [\"alice@xray.fake\"] and .users[0].managed and .system.installed' ${S}"
+    check "安装并接入后 Worker 显示已同步，配置有效" bash -c "$(declare -f wstate); W=${W}; wstate '.agents[\"${sid}\"] | .joined and (.pending | not)' && jq -e 'all(.inbounds[]; .settings | (.clients // .users) | length == 1)' ${C}"
+    aid=$(wstate -r '.users[0].id')
+    adm user-del "{\"id\":\"${aid}\"}" >/dev/null
+    x worker sync >/dev/null 2>&1
+    check "Worker 的用户全部删除后用临时用户占位" jq -e '(.users | length) == 1 and .users[0].placeholder' "${S}"
+    check "用临时用户占位时配置有效" xray_ok
+    adm user-add '{"name":"bob","all":true}' >/dev/null
+    x worker sync >/dev/null 2>&1
+    check "有用户后删除临时用户" jq -e '[.users[].email] == ["bob@xray.fake"]' "${S}"
+    wipe
+    check "名单为空时安装并接入，也用临时用户占位" bash -c "$(declare -f adm wstate); W=${W}; adm user-del \"{\\\"id\\\":\\\"\$(wstate -r '.users[0].id')\\\"}\" >/dev/null; bash ${HERE}/easyxray install --domain test.example.com --worker ${W} $(nkey) >/dev/null 2>&1 && jq -e '(.users | length) == 1 and .users[0].placeholder' ${S}"
+    x worker leave >/dev/null 2>&1
+    check "退出后临时用户变成普通的本机用户" jq -e '.users[0].placeholder == null' "${S}"
+    wipe
+    x install --domain test.example.com --full >/dev/null 2>&1
     kill "${worker_pid}"
     wait "${worker_pid}" 2>/dev/null
     cat "${R}/worker.before" >"${S}"

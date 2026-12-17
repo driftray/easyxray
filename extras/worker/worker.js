@@ -212,14 +212,14 @@ async function saveNodes(env, server, old, got) {
 
 // ---------- 用户与服务器同步（D1） ----------
 //
-// users 用户，user_servers 用户在哪些服务器上，agents 接入的服务器，user_nodes 服务器报上来的节点。
+// users 用户，all_servers 为 1 时包含全部服务器、以后添加的也自动加上。user_servers 用户在哪些服务器上，agents 接入的服务器，user_nodes 服务器报上来的节点。
 // usage_last 每台服务器最近报上来的累计值，usage_daily 每天的用量（北京时间）。共用账户的用量记在 SHARED 名下。
 // 服务器实际有的用户（agents.reported）和应有的不同，就是还没同步，定时任务会再唤醒它。
 
-const SCHEMA_VERSION = 1;
+const SCHEMA_VERSION = 2;
 const SCHEMA = [
   'CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL)',
-  "CREATE TABLE IF NOT EXISTS users (id TEXT PRIMARY KEY, name TEXT NOT NULL UNIQUE, note TEXT NOT NULL, token TEXT NOT NULL UNIQUE, enabled INTEGER NOT NULL, protocols TEXT, expires_at INTEGER, reminded TEXT NOT NULL DEFAULT '', created_at INTEGER NOT NULL)",
+  "CREATE TABLE IF NOT EXISTS users (id TEXT PRIMARY KEY, name TEXT NOT NULL UNIQUE, note TEXT NOT NULL, token TEXT NOT NULL UNIQUE, enabled INTEGER NOT NULL, protocols TEXT, expires_at INTEGER, reminded TEXT NOT NULL DEFAULT '', created_at INTEGER NOT NULL, all_servers INTEGER NOT NULL DEFAULT 0)",
   'CREATE TABLE IF NOT EXISTS user_servers (user_id TEXT NOT NULL, server_id TEXT NOT NULL, PRIMARY KEY (user_id, server_id))',
   "CREATE TABLE IF NOT EXISTS agents (server_id TEXT PRIMARY KEY, key_hash TEXT NOT NULL UNIQUE, wake_url TEXT NOT NULL DEFAULT '', reported TEXT NOT NULL DEFAULT '[]', conflicts TEXT NOT NULL DEFAULT '[]', version TEXT NOT NULL DEFAULT '', last_seen INTEGER NOT NULL DEFAULT 0, can_upgrade INTEGER NOT NULL DEFAULT 0, upgrade_state TEXT NOT NULL DEFAULT '', upgrade_id TEXT NOT NULL DEFAULT '', upgrade_error TEXT NOT NULL DEFAULT '', upgrade_at INTEGER NOT NULL DEFAULT 0)",
   'CREATE TABLE IF NOT EXISTS user_nodes (server_id TEXT NOT NULL, name TEXT NOT NULL, nodes TEXT NOT NULL, updated_at INTEGER NOT NULL, PRIMARY KEY (server_id, name))',
@@ -254,6 +254,10 @@ async function prepareDb(env) {
   const r = await d.prepare("SELECT value FROM settings WHERE key = 'schema'").first().catch(() => null);
   if (r && Number(r.value) >= SCHEMA_VERSION) return;
   await d.batch(SCHEMA.map((s) => d.prepare(s)));
+  // 1.0 建的用户表没有这一列；已经有时会报重复，忽略
+  await d.prepare('ALTER TABLE users ADD COLUMN all_servers INTEGER NOT NULL DEFAULT 0').run().catch((e) => {
+    if (!/duplicate column/i.test(String(e && e.message))) throw e;
+  });
   const put = (k, v) => d.prepare('INSERT OR IGNORE INTO settings (key, value) VALUES (?, ?)').bind(k, v);
   const moved = [];
   if (env.EZX) {
@@ -265,7 +269,7 @@ async function prepareDb(env) {
       if (v) moved.push(put(k, v));
     }
   }
-  await d.batch([...moved, put('schema', String(SCHEMA_VERSION))]);
+  await d.batch([...moved, d.prepare("INSERT OR REPLACE INTO settings (key, value) VALUES ('schema', ?)").bind(String(SCHEMA_VERSION))]);
 }
 
 const rows = async (stmt) => (await stmt.all()).results;
@@ -513,10 +517,12 @@ async function remindExpiry(env, d, cfg) {
   }
 }
 
-// 用户是否已经在所有选中的服务器上建好
+// 用户是否已经在所有选中的服务器上建好。还没接入的服务器不等
 async function userReady(d, user) {
   const have = new Set((await rows(d.prepare('SELECT server_id FROM user_nodes WHERE name = ?').bind(user.name))).map((x) => x.server_id));
-  return user.servers.length > 0 && user.servers.every((id) => have.has(id));
+  const joined = new Set((await rows(d.prepare('SELECT server_id FROM agents WHERE last_seen > 0'))).map((x) => x.server_id));
+  const need = user.servers.filter((id) => joined.has(id));
+  return need.length > 0 && need.every((id) => have.has(id));
 }
 
 // 共用订阅转为用户：用户在各台服务器上建好之前，原地址继续用共用节点；建好之后删掉共用订阅，同一个地址改由用户提供
@@ -547,6 +553,7 @@ async function listUsers(d) {
     expiresAt: u.expires_at || 0,
     active: Boolean(u.enabled) && (!u.expires_at || u.expires_at > Date.now()),
     protocols: u.protocols ? JSON.parse(u.protocols) : null,
+    all: Boolean(u.all_servers),
     servers: servers[u.id] || [],
   }));
 }
@@ -578,7 +585,7 @@ async function userNameError(d, name) {
 
 function insertUser(d, u) {
   return [
-    d.prepare('INSERT INTO users (id, name, note, token, enabled, protocols, expires_at, created_at) VALUES (?, ?, ?, ?, 1, ?, ?, ?)').bind(u.id, u.name, u.note, u.token, u.protocols && JSON.stringify(u.protocols), u.expiresAt, Date.now()),
+    d.prepare('INSERT INTO users (id, name, note, token, enabled, protocols, expires_at, created_at, all_servers) VALUES (?, ?, ?, ?, 1, ?, ?, ?, ?)').bind(u.id, u.name, u.note, u.token, u.protocols && JSON.stringify(u.protocols), u.expiresAt, Date.now(), u.all ? 1 : 0),
     ...u.servers.map((s) => d.prepare('INSERT INTO user_servers (user_id, server_id) VALUES (?, ?)').bind(u.id, s)),
   ];
 }
@@ -601,7 +608,9 @@ async function mutateUsers(env, ctx, cfg, action, b) {
     case 'user-add':
     case 'user-update': {
       const protocols = cleanList(b.protocols, PROTOCOL_IDS);
-      const servers = cleanList(b.servers, joined) || [];
+      const all = b.all === true;
+      // 还没接入的服务器，只有「全部服务器」或者在添加服务器时选过才会有
+      const servers = all ? cfg.servers.map((s) => s.id) : cleanList(b.servers, [...joined, ...(user ? user.servers : [])]) || [];
       if (protocols && protocols.length === 0) return { error: '至少选择一个协议' };
       if (servers.length === 0) return { error: '至少选择一台已接入的服务器' };
       const note = cleanName(b.note);
@@ -611,12 +620,12 @@ async function mutateUsers(env, ctx, cfg, action, b) {
         const name = cleanUserName(b.name);
         const error = await userNameError(d, name);
         if (error) return { error };
-        await d.batch(insertUser(d, { id: randomHex(16), name, note, token: randomHex(32), protocols, servers, expiresAt }));
+        await d.batch(insertUser(d, { id: randomHex(16), name, note, token: randomHex(32), protocols, servers, all, expiresAt }));
         return later(servers);
       }
       if (!user) return { error: '没有这个用户' };
       await d.batch([
-        d.prepare('UPDATE users SET note = ?, protocols = ?, reminded = CASE WHEN expires_at IS ? THEN reminded ELSE \'\' END, expires_at = ? WHERE id = ?').bind(note, protocols && JSON.stringify(protocols), expiresAt, expiresAt, user.id),
+        d.prepare('UPDATE users SET note = ?, protocols = ?, reminded = CASE WHEN expires_at IS ? THEN reminded ELSE \'\' END, expires_at = ?, all_servers = ? WHERE id = ?').bind(note, protocols && JSON.stringify(protocols), expiresAt, expiresAt, all ? 1 : 0, user.id),
         d.prepare('DELETE FROM user_servers WHERE user_id = ?').bind(user.id),
         ...servers.map((s) => d.prepare('INSERT INTO user_servers (user_id, server_id) VALUES (?, ?)').bind(user.id, s)),
       ]);
@@ -650,16 +659,18 @@ async function mutateUsers(env, ctx, cfg, action, b) {
       const sub = cfg.subs.find((s) => s.id === b.id);
       if (!sub) return { error: '没有这个订阅' };
       if (sub.convert) return { error: '这个订阅正在转换' };
-      const servers = sub.servers || cfg.servers.filter((s) => s.url).map((s) => s.id);
-      if (servers.length === 0) return { error: '这个订阅里没有服务器' };
+      const all = !sub.servers;
+      const now = sub.servers || cfg.servers.filter((s) => s.url).map((s) => s.id); // 现在订阅里有节点的服务器
+      if (now.length === 0) return { error: '这个订阅里没有服务器' };
+      const servers = all ? cfg.servers.map((s) => s.id) : now;
       const states = await agentStates(d);
-      const missing = cfg.servers.filter((s) => servers.includes(s.id) && !(states[s.id] && states[s.id].joined)).map((s) => s.name);
+      const missing = cfg.servers.filter((s) => now.includes(s.id) && !(states[s.id] && states[s.id].joined)).map((s) => s.name);
       if (missing.length) return { error: '请先接入这些服务器：' + missing.join('、') };
       const name = cleanUserName(b.name);
       const error = await userNameError(d, name);
       if (error) return { error };
       const id = randomHex(16);
-      await d.batch(insertUser(d, { id, name, note: sub.name, token: sub.token, protocols: sub.protocols, servers, expiresAt: null }));
+      await d.batch(insertUser(d, { id, name, note: sub.name, token: sub.token, protocols: sub.protocols, servers, all, expiresAt: null }));
       sub.convert = id;
       await saveConfig(env, cfg);
       return later(servers);
@@ -682,6 +693,21 @@ async function mutateUsers(env, ctx, cfg, action, b) {
     default:
       return { error: '未知操作' };
   }
+}
+
+// 设置一台服务器上有哪些用户。选了「全部服务器」的用户始终包含；ids 不是数组时只处理这些用户
+async function setServerUsers(env, serverId, ids) {
+  const d = await db(env);
+  const users = await listUsers(d);
+  const want = users.filter((u) => u.all || (Array.isArray(ids) ? ids.includes(u.id) : u.servers.includes(serverId)));
+  const add = want.filter((u) => !u.servers.includes(serverId));
+  const del = users.filter((u) => u.servers.includes(serverId) && !want.includes(u));
+  const batch = [
+    ...add.map((u) => d.prepare('INSERT OR IGNORE INTO user_servers (user_id, server_id) VALUES (?, ?)').bind(u.id, serverId)),
+    ...del.map((u) => d.prepare('DELETE FROM user_servers WHERE user_id = ? AND server_id = ?').bind(u.id, serverId)),
+  ];
+  if (batch.length) await d.batch(batch);
+  return batch.length > 0;
 }
 
 // 删除服务器时清掉它的密钥和用户记录
@@ -1023,6 +1049,7 @@ async function mutate(env, ctx, cfg, action, b) {
         const id = randomHex(8);
         cfg.servers.push({ id, name });
         await saveConfig(env, cfg);
+        await setServerUsers(env, id, b.users);
         return { ok: true, id };
       }
       const s = cfg.servers.find((x) => x.id === b.id);
@@ -1035,6 +1062,7 @@ async function mutate(env, ctx, cfg, action, b) {
       }
       s.name = name;
       await saveConfig(env, cfg);
+      if (Array.isArray(b.users) && (await setServerUsers(env, s.id, b.users))) ctx.waitUntil(wake(env, [s.id]));
       return { ok: true };
     }
     case 'server-up': {
@@ -1418,9 +1446,10 @@ function field(label, input, hint) {
   input.id = 'f-' + (field.n = (field.n || 0) + 1);
   return el('div', { class: 'field' }, el('label', { for: input.id }, label), input, hint ? el('div', { class: 'hint' }, hint) : null);
 }
+// items：[值, 文字, 固定勾选]
 function checks(label, items, selected, group, hint) {
   return el('fieldset', {}, el('legend', {}, label),
-    items.length ? el('div', { class: 'checks' }, items.map(([id, title]) => el('label', {}, el('input', { type: 'checkbox', value: id, 'data-group': group, checked: !selected || selected.includes(id) }), title))) : null,
+    items.length ? el('div', { class: 'checks' }, items.map(([id, title, fixed]) => el('label', {}, el('input', { type: 'checkbox', value: id, 'data-group': group, checked: fixed || !selected || selected.includes(id), disabled: Boolean(fixed) }), title))) : null,
     hint ? el('div', { class: 'hint' }, hint) : null);
 }
 // 勾选的值；全部勾选且 all 为真时返回 null（以后新加的也包含）
@@ -1455,7 +1484,7 @@ const daysLeft = (u) => (u.expiresAt ? Math.floor((u.expiresAt - Date.now()) / 8
 // 用户在一台服务器上的状态：[样式, 文字]
 function userOn(u, id) {
   const a = S.agents[id];
-  if (!a || !a.joined) return ['bad', '未接入'];
+  if (!a || !a.joined) return ['', '未接入'];
   if (a.conflicts.includes(u.name)) return ['bad', '同名冲突'];
   if (a.reported.includes(u.name) !== u.active) return ['warn', '等待同步'];
   return u.active ? ['ok', ''] : ['', ''];
@@ -1549,7 +1578,7 @@ function viewUsers() {
   return [
     head('本月共用 ' + size(S.users.reduce((n, u) => n + u.usage.month, 0)) + '，今天 ' + size(S.users.reduce((n, u) => n + u.usage.today, 0)) + '（上传加下载）。', btn('刷新用量', () => act('users-sync', {}, '正在从服务器读取…').then((r) => r && watch(3))), add),
     el('div', { class: 'list' }, S.users.map((u) => item(
-      u.id, u.name, u.note, '本月 ' + size(u.usage.month) + ' · ' + (u.servers.map(serverName).join('、') || '没有服务器') + (u.expires ? ' · ' + u.expires + ' 到期' : ''), userState(u),
+      u.id, u.name, u.note, '本月 ' + size(u.usage.month) + ' · ' + (u.all ? '全部服务器' : u.servers.map(serverName).join('、') || '没有服务器') + (u.expires ? ' · ' + u.expires + ' 到期' : ''), userState(u),
       btn('复制订阅', () => copy(S.base + '/s/' + u.token)),
       () => [
         facts([
@@ -1586,14 +1615,20 @@ function userDialog(u) {
   const note = el('input', { type: 'text', placeholder: '小王', value: u ? u.note : '', autocomplete: 'off' });
   const expires = el('input', { type: 'date', value: u ? u.expires : '' });
   const list = S.servers.filter((s) => S.agents[s.id] && (S.agents[s.id].joined || (u && u.servers.includes(s.id))));
+  const all = el('input', { type: 'checkbox', checked: u ? u.all : true });
+  const servers = checks('服务器', list.map((s) => [s.id, s.name]), u ? u.servers : null, 's', list.length < S.servers.length ? '没有接入的服务器不显示，先在「服务器」中接入' : u ? '取消勾选会从那台服务器上删除这个用户' : '');
+  const pick = () => { servers.hidden = all.checked; };
+  all.addEventListener('change', pick);
+  pick();
   dialog(u ? '修改用户' : '添加用户', [
     field('用户名', name, u ? '用户名不能修改' : '英文字母、数字和 . _ -'),
     field('备注（可选）', note),
     field('到期日（可选）', expires, '这一天结束后（北京时间）自动停用，到期前 3 天发 Telegram 提醒。留空为不限期'),
-    checks('服务器', list.map((s) => [s.id, s.name]), u ? u.servers : null, 's', list.length < S.servers.length ? '没有接入的服务器不显示，先在「服务器」中接入' : u ? '取消勾选会从那台服务器上删除这个用户' : ''),
+    el('label', { class: 'switch' }, all, '全部服务器，以后添加的也自动加上'),
+    servers,
     checks('协议', S.protocols, u ? u.protocols : null, 'p', '只影响订阅里列出哪些节点'),
   ], u ? '保存' : '添加', (form) => then(
-    call(u ? 'user-update' : 'user-add', { id: u ? u.id : undefined, name: name.value, note: note.value, expires: expires.value, servers: picked(form, 's'), protocols: picked(form, 'p', true) })
+    call(u ? 'user-update' : 'user-add', { id: u ? u.id : undefined, name: name.value, note: note.value, expires: expires.value, all: all.checked, servers: picked(form, 's'), protocols: picked(form, 'p', true) })
       .then(() => { if (u) delete previews[u.id]; }), u ? '已保存' : '已添加，正在同步到服务器', true));
 }
 
@@ -1666,22 +1701,42 @@ function serverDialog(s) {
   dialog(s ? '修改服务器' : '添加服务器', [
     field('名称', name, '显示在节点名里，例如「日本_Hysteria2」'),
     url ? field('共用节点的 JSON 订阅地址', url, '用于共用订阅') : null,
-  ], s ? '保存' : '添加', async () => {
-    const r = await call(s ? 'server-update' : 'server-add', { id: s ? s.id : undefined, name: name.value, url: url ? url.value.trim() : undefined });
+    S.users.length ? checks('用户', S.users.map((u) => [u.id, u.name, u.all]), S.users.filter((u) => u.all || (s && u.servers.includes(s.id))).map((u) => u.id), 'u',
+      (S.users.some((u) => u.all) ? '选了「全部服务器」的用户固定包含。' : '') + (s ? '取消勾选会从这台服务器上删除这个用户' : '')) : null,
+  ], s ? '保存' : '添加', async (form) => {
+    const r = await call(s ? 'server-update' : 'server-add', { id: s ? s.id : undefined, name: name.value, url: url ? url.value.trim() : undefined, users: S.users.length ? picked(form, 'u') : undefined });
     if (url) await call('server-refresh', { id: s.id });
-    await then(Promise.resolve(), s ? '已保存' : '已添加');
+    await then(Promise.resolve(), s ? '已保存' : '已添加', Boolean(s));
     if (!s) setTimeout(() => joinDialog(S.servers.find((x) => x.id === r.id)));
   });
 }
 
+// 新服务器用一条命令安装并接入；已经安装 easyxray 的只需要接入
 async function joinDialog(s) {
   try {
-    const cmd = 'ezx worker join ' + S.base + ' ' + (await call('agent-key', { id: s.id })).key;
-    dialog('接入「' + s.name + '」', [
-      el('p', {}, '在这台服务器上用 root 运行下面的命令。密钥只显示这一次，不要发给别人。'),
-      el('code', { class: 'cmd' }, cmd),
-      btn('复制命令', () => copy(cmd), 'main'),
-    ]);
+    const link = S.base + ' ' + (await call('agent-key', { id: s.id })).key;
+    const a = S.agents[s.id];
+    const had = Boolean(s.url || (a && a.joined));
+    const mode = (value, text) => el('label', {}, el('input', { type: 'radio', name: 'mode', value, checked: (value === 'join') === had, onchange: show }), text);
+    const host = el('input', { type: 'text', placeholder: 'box.example.com', autocapitalize: 'off', autocomplete: 'off', spellcheck: 'false', oninput: show });
+    const full = el('input', { type: 'checkbox', onchange: show });
+    const fresh = el('div', {}, field('服务器的域名', host, '先把这个域名解析到服务器的 IP'), el('label', { class: 'switch' }, full, '安装全部 5 个协议（默认只安装 Reality-Vision 和 Hysteria2）'));
+    const code = el('code', { class: 'cmd' });
+    const copyBtn = btn('复制命令', () => copy(code.textContent), 'main');
+    const box = el('div', {}, el('fieldset', {}, el('legend', {}, '服务器'), el('div', { class: 'checks' }, mode('install', '还没有安装 easyxray'), mode('join', '已经安装 easyxray'))), fresh,
+      el('p', {}, '在这台服务器上用 root 运行下面的命令。密钥只显示这一次，不要发给别人。'), code, copyBtn);
+    function show() {
+      const install = box.querySelector('input[name=mode]:checked').value === 'install';
+      const name = host.value.trim().toLowerCase();
+      const ok = /^([a-z0-9]([a-z0-9-]*[a-z0-9])?\\.)+[a-z]{2,}$/.test(name);
+      fresh.hidden = !install;
+      copyBtn.disabled = install && !ok;
+      code.textContent = !install ? 'ezx worker join ' + link
+        : ok ? 'wget -N https://raw.githubusercontent.com/driftray/easyxray/main/install.sh && bash install.sh --domain ' + name + (full.checked ? ' --full' : '') + ' --worker ' + link
+        : '填写域名后显示命令';
+    }
+    show();
+    dialog('接入「' + s.name + '」', box);
     $('dlg').addEventListener('close', () => load().then(watch), { once: true });
   } catch (e) {
     toast(e.message);
@@ -1724,7 +1779,7 @@ function convertDialog(sub) {
   dialog('把「' + sub.name + '」转为用户', [
     el('p', {}, '订阅地址不变，不用重新发给对方。转换后有独立的凭据，可以单独查看用量、停用和设置到期日。'),
     field('用户名', name, '英文字母、数字和 . _ -'),
-    sub.servers ? null : el('p', {}, '这个订阅包含全部服务器。转换后包含现在的 ' + S.servers.filter((s) => s.url).length + ' 台，以后新加的需要手动勾选。'),
+    sub.servers ? null : el('p', {}, '这个订阅包含全部服务器。转换后仍然包含全部服务器，以后添加的也自动加上。'),
   ], '转换', () => then(call('user-from-sub', { id: sub.id, name: name.value }), '正在转换', true));
 }
 

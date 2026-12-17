@@ -20,6 +20,7 @@ easyxray ${EZ_VERSION}：简单、安全的 Xray 管理工具
                                   首次安装。默认推荐安装（Reality-Vision + Hysteria2），--full 安装全部 5 个协议
                                   --hy2-port 指定 Hysteria2 端口（默认 16384-16402 内随机），--hy2-hop 同时打开端口跳跃
                                   --hy2-bandwidth 设置服务端带宽（Mbps，丢包率高的线路用），test 表示现场测速
+          [--worker 地址 密钥]    安装后接入 Worker，不创建本机用户
   install --no-domain [--target 伪装域名] [--full] [--address IP] [--email 邮箱]
                                   无域名安装（不推荐，只在没有域名时使用）：只有 Reality，没有订阅地址
   install --restore 备份文件      在新服务器上从备份恢复，沿用原来的用户、密钥和端口
@@ -88,7 +89,7 @@ link_commands() {
 }
 
 cmd_install() {
-    local domain='' full='' protocols='' range='' email='' restore='' nodomain='' target='' address='' hy2_port='' hy2_hop='' hy2_bw='' xray_version p
+    local domain='' full='' protocols='' range='' email='' restore='' nodomain='' target='' address='' hy2_port='' hy2_hop='' hy2_bw='' worker='' worker_key='' xray_version p
     ez_lock
     while (($#)); do
         case "$1" in
@@ -103,12 +104,22 @@ cmd_install() {
         --protocols) protocols=$2; shift ;;
         --port-range) range=$2; shift ;;
         --email) email=$2; shift ;;
+        --worker)
+            (($# > 2)) || die "用法：--worker 地址 密钥，请从 Worker 管理页面复制完整的命令"
+            worker_check_args "$2" "$3"
+            worker=$2 worker_key=$3
+            shift 2
+            ;;
         --restore) restore=$2; shift ;;
         *) die "未知参数：$1" ;;
         esac
         shift
     done
     require_root
+    if [[ -n "${worker}" ]]; then
+        [[ -z "${nodomain}" ]] || die "无域名模式不能接入 Worker"
+        [[ -z "${email}" ]] || die "--email 和 --worker 只能选一个：接入 Worker 后用户在管理页面添加"
+    fi
     if state_exists && [[ "$(state_get '.system.installed')" == "true" ]]; then
         die "已经安装过了（${EZ_STATE}）。修改设置请用其他命令，重新安装请先 uninstall"
     fi
@@ -127,6 +138,7 @@ cmd_install() {
     if state_exists && no_domain; then
         [[ -z "${domain}" ]] || die "已有的配置是无域名模式；要改用域名，请先运行 easyxray uninstall --purge 删除原来的配置"
         nodomain=1
+        [[ -z "${worker}" ]] || die "无域名模式不能接入 Worker"
         [[ -z "${target}" ]] && target=$(state_get .realityTarget)
         [[ -z "${address}" ]] && address=$(state_get .address)
     fi
@@ -174,6 +186,8 @@ cmd_install() {
         die "Hysteria2 端口不正确：${hy2_port}"
 
     install_packages ${nodomain:+nodomain}
+    # 地址或密钥不能用时，在开始安装之前停止
+    [[ -z "${worker}" ]] || worker_request /agent/ping '' "${worker%/}" "${worker_key}" >/dev/null || die "无法接入 Worker，已停止安装"
     ensure_service_user
     mkdir -p "${EZ_ETC}" "${EZ_XRAY_CONF}" "${EZ_TLS}" "${EZ_SUB}" "${EZ_LOG}" "${EZ_SNAPSHOTS}"
     # 上次安装没有完成时沿用已经生成的密钥、端口和用户
@@ -223,7 +237,9 @@ cmd_install() {
     done
     [[ -n "${hy2_hop}" ]] && hysteria2_set_hop "${hy2_hop}"
     [[ -n "${hy2_bw}" ]] && install_hy2_bandwidth "${hy2_bw}"
-    if [[ "$(jq '.users | length' "${EZ_STATE}")" -eq 0 ]]; then
+    if [[ -n "${worker}" ]]; then
+        user_placeholder_state # 用户由 Worker 添加
+    elif [[ "$(jq '.users | length' "${EZ_STATE}")" -eq 0 ]]; then
         email=$(user_add_state "${email}")
     else
         email=$(jq -r '.users[0].email' "${EZ_STATE}")
@@ -236,6 +252,15 @@ cmd_install() {
     ok "安装完成"
     cmd_protocol_list
     warn "请在云服务商的安全组里放行：$(cloud_ports | sort -u | tr '\n' ' ')"
+    if [[ -n "${worker}" ]]; then
+        # 在子 shell 里运行：接入失败时 die 不影响已经完成的安装
+        (worker_join "${worker}" "${worker_key}") && return 0
+        warn "easyxray 已经安装，但没有完成接入"
+        worker_joined && return 0
+        info "请在管理页面重新生成命令，再运行 ezx worker join 地址 密钥"
+        state_update '.users |= map(del(.placeholder))'
+        email=$(jq -r '.users[0].email' "${EZ_STATE}")
+    fi
     cmd_sub "${email}"
     no_domain || worker_joined || info "可以用 Cloudflare Worker 搭一个网页来管理用户和用量，一台或多台服务器都可以：菜单「2 用户管理 → 3 接入 Worker」"
 }
@@ -1021,7 +1046,7 @@ menu_users() {
     ui_title "用户管理"
     ui_rule
     for i in "${!emails[@]}"; do
-        ui_row "${C_DIM}$(pad "$((i + 1))" 3)${C_RESET}${emails[$i]}$(user_managed "${emails[$i]}" && printf '  %s由 Worker 管理%s' "${C_DIM}" "${C_RESET}")"
+        ui_row "${C_DIM}$(pad "$((i + 1))" 3)${C_RESET}${emails[$i]}$(user_managed "${emails[$i]}" && printf '  %s由 Worker 管理%s' "${C_DIM}" "${C_RESET}")$(user_is_placeholder "${emails[$i]}" && printf '  %s临时用户，有其他用户后自动删除%s' "${C_DIM}" "${C_RESET}")"
     done
     ui_rule
     worker_joined && ui_row "${C_DIM}Worker $(state_get .worker.url)，最近同步：$(worker_last_sync)${C_RESET}"

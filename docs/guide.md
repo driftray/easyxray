@@ -165,16 +165,17 @@ curl -fsSL https://raw.githubusercontent.com/driftray/easyxray/main/install.sh |
 | `--protocols a,b` | 指定要安装的协议，例如 `--protocols reality-vision,xhttp-tls`。无域名安装必须包含 `reality-vision` |
 | `--port-range 起-止` | 随机端口的范围，默认 `8000-8100` |
 | `--email 邮箱` | 第一个用户的邮箱，不填时自动生成 `随机前缀@xray.fake` |
+| `--worker 地址 密钥` | 安装后接入 Worker，不创建本机用户。完整的命令在 Worker 管理页面添加服务器时显示。已经安装时只接入。不能和 `--email`、`--no-domain` 同时使用 |
 | `--hy2-port 端口` | Hysteria2 的端口，不填时在 `16384-16402` 内随机选择 |
 | `--hy2-hop 起-止` | 打开 Hysteria2 端口跳跃，例如 `16384-16402` |
 | `--hy2-bandwidth 上行,下行` | Hysteria2 服务端带宽（Mbps），丢包率高的线路使用；写 `test` 时现场测速 |
-| `--version 版本` | 安装指定版本，例如 `--version v0.9.3`，不填时安装最新版本 |
+| `--version 版本` | 安装指定版本，例如 `--version v1.0.0`，不填时安装最新版本 |
 | `--restore 备份文件` | 从备份恢复，见[从备份恢复](#从备份恢复) |
 | `--no-domain` | 无域名安装，见[无域名安装](#无域名安装) |
 | `--target 域名` | 无域名安装的伪装域名，不填时自动推荐 |
 | `--address IP` | 无域名安装时客户端连接的 IP，不填时自动获取 |
 
-已经安装时带参数运行只会提示已安装，不会重复安装。
+已经安装时带参数运行只会提示已安装，不会重复安装；带 `--worker` 时接入 Worker。
 
 ### 无域名安装
 
@@ -323,7 +324,7 @@ Hysteria2 默认使用 BBR，不用填写带宽。丢包率高的线路需要服
 |---|---|
 | 1 添加用户 | 输入邮箱，直接回车则自动生成 `随机前缀@xray.fake`，添加后显示该用户的订阅 |
 | 2 删除用户 | 输入用户编号并确认，该用户从所有协议中删除，订阅地址同时失效。至少保留一个用户 |
-| 3 接入 Worker | 粘贴 Worker 管理页面上显示的命令，之后在那里统一管理用户。无域名模式不支持 |
+| 3 接入 Worker | 粘贴 Worker 管理页面上显示的命令，之后在那里统一管理用户。有本机用户时询问是否删除，默认保留。无域名模式不支持 |
 | 3 立即同步 | 接入 Worker 后显示。立即与 Worker 同步一次用户和用量 |
 | 4 退出 Worker | 接入 Worker 后显示。不再同步，Worker 添加的用户保留在这台服务器上 |
 | 5 关闭从管理页面升级 | 接入 Worker 后显示。关闭后，管理页面不能升级这台服务器的 easyxray；再选一次重新允许 |
@@ -515,7 +516,7 @@ ezx geo update                        # 更新 geo 数据
 ezx geo auto off                      # 关闭 geo 数据自动更新（on 为开启）
 ezx mptcp on                          # 开启系统的 MPTCP（默认关闭，off 为关闭）
 ezx update                            # 更新 easyxray 到最新发布版本
-ezx update v0.9.3                     # 更新或换回指定版本
+ezx update v1.0.0                     # 更新或换回指定版本
 ezx xray version
 ezx xray use                          # 更新到 Xray 最新正式版（也可以写版本号），确认后切换，-y 不确认
 ezx log debug 30                      # 开启调试日志 30 分钟
