@@ -30,8 +30,8 @@ Worker 只提供订阅和管理页面，不经过上网流量。
 
 用 Cloudflare Access 保护管理页面，只有指定的 Cloudflare 账号能打开。
 
-1. **登录方式**：Zero Trust → 集成 → 身份提供商，没有 Cloudflare 时添加，并开启「仅限账户成员」。
-2. **添加应用**：Zero Trust → Access → 应用程序 → 添加 → 自托管。域名填 `sub.example.com`，路径填 `admin`，登录方式只选 Cloudflare。
+1. **登录方式**：Zero Trust → 集成（Integrations）→ 身份提供商（Identity providers）。列表里没有 Cloudflare 时，点「添加新的身份提供商」，选择 Cloudflare，开启「仅限账户成员」（Restrict to account members）并保存。
+2. **添加应用**：Zero Trust → Access 控制（Access controls）→ 应用程序（Applications）→ 创建新应用程序，类型选「自托管和专用」（Self-hosted and private），添加公共主机名：域名填 `sub.example.com`，路径填 `admin`。登录方式只选 Cloudflare。
 3. **策略**：操作选「允许」，包含条件选「电子邮件」，填自己的 Cloudflare 账号邮箱。
 4. **设置变量**：在 Worker 的「变量和机密」中添加两个文本变量，然后部署：
    - `ACCESS_TEAM`：团队域名，例如 `example.cloudflareaccess.com`
