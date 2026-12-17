@@ -1382,7 +1382,7 @@ function viewServers() {
   if (S.servers.length === 0) return [empty('还没有服务器', '添加 easyxray 服务器的 JSON 订阅地址。', add)];
   const allJoined = !S.users || S.servers.every((s) => S.agents[s.id] && S.agents[s.id].joined);
   return [
-    head('排在前面的服务器，故障切换时优先使用。', btn('全部刷新', () => { toast('正在刷新…'); act('server-refresh', {}, '已刷新'); }), add),
+    head('节点按这个顺序排列，mihomo 的「故障切换」优先使用前面的服务器。', btn('全部刷新', () => { toast('正在刷新…'); act('server-refresh', {}, '已刷新'); }), add),
     el('div', { class: 'list' }, S.servers.map((s, i) => {
       const st = S.status[s.id];
       const mon = S.monitor[s.id];

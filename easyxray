@@ -12,7 +12,7 @@ load_protocols
 
 usage() {
     cat <<EOF
-easyxray ${EZ_VERSION}：简单、安全的 Xray 服务器管理工具
+easyxray ${EZ_VERSION}：简单、安全的 Xray 管理工具
 用法：easyxray [命令]（不带命令进入菜单）
 
   install --domain 域名 [--full] [--protocols a,b] [--port-range 8000-8100] [--email 邮箱]
