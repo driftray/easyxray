@@ -3,7 +3,7 @@
 // 在 /admin 统一管理一台或多台 easyxray 服务器：添加用户、勾选服务器，接入的服务器自动建好同名用户，并把节点和用量报上来（/agent/）。
 // 每个用户一个订阅地址（/s/令牌 和 /s/令牌/mihomo），合并各台服务器的节点，节点名是「服务器名_协议」。
 //
-// 登录：加密变量 ADMIN_PASSWORD（HTTP Basic 认证）。也可以改用 Cloudflare Access：设置变量 ACCESS_TEAM（团队域名）和
+// 登录：用户名 admin，密码是加密变量 ADMIN_PASSWORD（HTTP Basic 认证）。也可以改用 Cloudflare Access：设置变量 ACCESS_TEAM（团队域名）和
 //       ACCESS_AUD（应用的 AUD 标记）后，只接受 Access 签发的登录凭证，不再使用密码。
 // 绑定：D1 数据库，变量名 DB，保存全部数据。
 // 可选：Cron 触发器（每 5 分钟）检查服务器、处理到期；加密变量 TELEGRAM_BOT_TOKEN 用来发通知。
@@ -26,6 +26,7 @@ const FETCH_TIMEOUT_MS = 10 * 1000;
 const CONNECT_TIMEOUT_MS = 8 * 1000;
 const CRON_REFRESH_MS = 29 * 60 * 1000; // 定时任务每次都检查服务器，但节点缓存约 30 分钟才写一次，减少写入次数
 const ALERT_AFTER = 2; // 连续几次检查失败才通知
+const ADMIN_USER = 'admin';
 const USER_DOMAIN = '@xray.fake'; // 服务器上的用户是「用户名@xray.fake」
 const MAX_REPORT = 4 * 1024 * 1024;
 const RELEASES_URL = 'https://github.com/driftray/easyxray/releases/latest';
@@ -74,16 +75,15 @@ async function checkAuth(req, env) {
   }
   if (!env.ADMIN_PASSWORD) return text('还没有设置管理密码（加密变量 ADMIN_PASSWORD），管理页面已关闭', 503);
   const header = req.headers.get('Authorization') || '';
-  let password = '';
+  let login = '';
   if (header.startsWith('Basic ')) {
     try {
-      const decoded = new TextDecoder().decode(Uint8Array.from(atob(header.slice(6)), (c) => c.charCodeAt(0)));
-      password = decoded.slice(decoded.indexOf(':') + 1);
+      login = new TextDecoder().decode(Uint8Array.from(atob(header.slice(6)), (c) => c.charCodeAt(0)));
     } catch (e) {
-      password = '';
+      login = '';
     }
   }
-  if (password && (await sameSecret(password, env.ADMIN_PASSWORD))) return null;
+  if (await sameSecret(login, ADMIN_USER + ':' + env.ADMIN_PASSWORD)) return null;
   return new Response('需要登录', {
     status: 401,
     headers: { 'WWW-Authenticate': 'Basic realm="easyxray", charset="UTF-8"', 'Content-Type': 'text/plain; charset=utf-8' },
