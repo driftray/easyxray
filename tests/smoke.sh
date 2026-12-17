@@ -413,7 +413,8 @@ if command -v node >/dev/null 2>&1 && node -e 'require("node:sqlite")' 2>/dev/nu
     x worker join "${W}" "$(adm agent-key "{\"id\":\"${sid}\"}" | jq -r .key)" >/dev/null 2>&1
     adm user-add '{"name":"alice","all":true}' >/dev/null
     x worker sync >/dev/null 2>&1
-    locals() { (export EZ_ETC="${R}/etc/easyxray"; source "${HERE}/lib/common.sh"; source "${HERE}/lib/worker.sh"; EZ_STATE="${S}"; worker_local_users); }
+    # 共用订阅的账户和 Worker 的用户都不算本机用户
+    locals() { bash -c "source '${HERE}/lib/common.sh'; source '${HERE}/lib/worker.sh'; worker_local_users"; }
     check "能列出本机用户" test "$(locals)" == "$(jq -r '[.users[] | select(.managed | not) | .email] | join("\n")' "${S}")"
     x worker leave >/dev/null 2>&1
     wipe
