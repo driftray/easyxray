@@ -409,6 +409,7 @@ cmd_worker() {
     leave) worker_leave ;;
     status) worker_status ;;
     sync) worker_sync && ok "已和 Worker 同步" ;;
+    save-usage) worker_joined && worker_usage_collect ;; # 停止 Xray 时由 systemd 调用
     *) die "用法：easyxray worker join 地址 密钥 | leave | status | sync" ;;
     esac
 }

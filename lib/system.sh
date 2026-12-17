@@ -151,9 +151,11 @@ fix_permissions() {
 }
 
 xray_restart() {
-    # 重启后统计清零，先把用量存下来
-    worker_joined && worker_usage_collect
-    no_system && return 0
+    # 重启后统计清零，先把用量存下来。正式运行时由服务的 ExecStop 保存（见 worker_units）
+    if no_system; then
+        worker_joined && worker_usage_collect
+        return 0
+    fi
     systemctl restart easyxray
 }
 

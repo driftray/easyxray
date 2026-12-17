@@ -3,7 +3,7 @@
 #   唤醒：Worker 有变化时访问 https://域名/s/<唤醒令牌>/wake，Nginx 记一行日志，systemd 发现日志变化后运行一次同步。
 #         唤醒请求里没有任何内容，用户名单由这台服务器用自己的密钥去 Worker 取
 #   同步：上报由 Worker 管理的用户和他们的节点，取回应有的名单，不一致时增删，再上报一次
-#   用量：每次同步和重启 Xray 之前读取统计，累加到 usage.json，上报累计值，由 Worker 算出每天的用量
+#   用量：每次同步和停止 Xray 之前（包括服务器重启、证书续期）读取统计，累加到 usage.json，上报累计值，由 Worker 算出每天的用量
 #   只增删带 managed 标记的用户，本机自己建的用户不动。状态在 .worker（url、key、wakeToken）
 
 # 唤醒日志由 Nginx 主进程（root）打开，放在只有 root 能写的目录，不放在 Xray 服务用户的日志目录
@@ -11,6 +11,7 @@ EZ_WAKE=${EZ_ETC}/wake
 EZ_WORKER_STATUS=${EZ_ETC}/worker-status.json
 EZ_USAGE=${EZ_ETC}/usage.json
 EZ_WORKER_UNIT=/etc/systemd/system/easyxray-worker
+EZ_WORKER_DROPIN=/etc/systemd/system/easyxray.service.d
 # 本机的 Xray 接口，只在接入 Worker 后开启，用来在线添加用户、读取用量
 EZ_API_PORT=31309
 
@@ -70,7 +71,8 @@ worker_units() {
     if [[ "${1:-}" == off ]] || ! worker_joined; then
         [[ -f "${EZ_WORKER_UNIT}.service" ]] || return 0
         systemctl disable --now easyxray-worker.path easyxray-worker.timer >/dev/null 2>&1
-        rm -f "${EZ_WORKER_UNIT}".{service,path,timer}
+        rm -f "${EZ_WORKER_UNIT}".{service,path,timer} "${EZ_WORKER_DROPIN}/worker.conf"
+        rmdir "${EZ_WORKER_DROPIN}" 2>/dev/null
         systemctl daemon-reload
         return 0
     fi
@@ -108,6 +110,12 @@ RandomizedDelaySec=1min
 [Install]
 WantedBy=timers.target
 EOF
+    # 不管由谁停止 Xray，都先保存用量。+ 表示用 root 运行，- 表示失败也不影响停止
+    mkdir -p "${EZ_WORKER_DROPIN}"
+    cat >"${EZ_WORKER_DROPIN}/worker.conf" <<EOF
+[Service]
+ExecStop=-+${EZ_HOME}/easyxray worker save-usage
+EOF
     systemctl daemon-reload
     systemctl enable --now easyxray-worker.path easyxray-worker.timer >/dev/null 2>&1
 }
@@ -137,11 +145,16 @@ worker_xray_stats() {
 }
 
 # 把新增的用量加到累计值里。只统计由 Worker 管理的用户；刚删除的用户留着，等上报后再清理。
-# epoch 标记一段连续的累计：文件丢失或用户重建后会变，Worker 据此知道计数是从 0 重新开始的
-worker_usage_collect() {
+# epoch 标记一段连续的累计：文件丢失或用户重建后会变，Worker 据此知道计数是从 0 重新开始的。
+# 停止 Xray 时也会调用，这时其他操作可能拿着 easyxray 的写锁在等它停止，所以用单独的锁
+worker_usage_collect() (
     local now tmp
+    if command -v flock >/dev/null 2>&1; then
+        exec 8>>"${EZ_USAGE}.lock" && flock -w 10 8 || return 0
+    fi
     now=$(worker_xray_stats) && [[ -n "${now}" ]] || return 0
-    [[ -s "${EZ_USAGE}" ]] || (umask 077 && printf '{"run":"","users":{},"total":{}}\n' >"${EZ_USAGE}")
+    # 没有文件，或断电后文件损坏时重新开始
+    jq -e '.users and .total' "${EZ_USAGE}" >/dev/null 2>&1 || (umask 077 && printf '{"run":"","users":{},"total":{}}\n' >"${EZ_USAGE}")
     tmp=$(mktemp "${EZ_USAGE}.XXXXXX")
     if jq -c --argjson now "${now}" --arg epoch "$(rand_hex 16)" \
         --argjson managed "$(jq -c '[.users[] | select(.managed) | .email]' "${EZ_STATE}")" '
@@ -157,7 +170,7 @@ worker_usage_collect() {
     else
         rm -f "${tmp}"
     fi
-}
+)
 
 # 上报成功后，清理已经不由 Worker 管理的用户
 worker_usage_prune() {
@@ -311,7 +324,7 @@ worker_leave() {
     n=$(jq '[.users[] | select(.managed)] | length' "${EZ_STATE}")
     worker_units off
     apply_change worker_leave_state || { worker_units; return 1; }
-    rm -rf "${EZ_WORKER_STATUS}" "${EZ_USAGE}" "${EZ_WAKE}"
+    rm -rf "${EZ_WORKER_STATUS}" "${EZ_USAGE}" "${EZ_USAGE}.lock" "${EZ_WAKE}"
     ok "已退出 Worker"
     ((n == 0)) || warn "Worker 添加的 ${n} 个用户保留在这台服务器上，不需要时用 ezx user del 删除"
 }

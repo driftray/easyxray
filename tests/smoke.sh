@@ -343,6 +343,11 @@ if command -v node >/dev/null 2>&1 && node -e 'require("node:sqlite")' 2>/dev/nu
     stats r2 10 20
     x worker sync >/dev/null 2>&1
     check "重启前先保存用量，重启后继续累加" bash -c "$(declare -f usage wstate used); R=${R}; W=${W}; usage '[160,220]' && used wang 380"
+    cp "${R}/etc/easyxray/usage.json" "${R}/usage.ok"
+    printf '{"run":' >"${R}/etc/easyxray/usage.json"
+    x worker save-usage >/dev/null 2>&1
+    check "用量文件损坏后能重新开始" bash -c "$(declare -f usage); R=${R}; usage '[10,20]'"
+    cp "${R}/usage.ok" "${R}/etc/easyxray/usage.json"
     check "由 Worker 管理的用户不能在本机删除" bash -c "! bash ${HERE}/easyxray user del wang@xray.fake"
     uid=$(wstate -r '.users[] | select(.name == "li") | .id')
     adm user-del "{\"id\":\"${uid}\"}" >/dev/null
