@@ -67,7 +67,7 @@ ui_banner() {
     ui_row "  ${C_CYAN}├┤ ├─┤└─┐└┬┘┌┴┬┘├┬┘├─┤└┬┘${C_RESET}   ${C_DIM}v${EZ_VERSION}${C_RESET}"
     ui_row "  ${C_CYAN}└─┘┴ ┴└─┘ ┴ ┴ └─┴└─┴ ┴ ┴${C_RESET}"
     ui_row "  ${C_BOLD}简单、安全的 Xray 管理工具，从一台到多台服务器${C_RESET}"
-    ui_row "  ${C_DIM}一条命令安装 · 失败自动回滚 · 多台服务器统一管理用户和用量${C_RESET}"
+    ui_row "  ${C_DIM}一条命令安装 · 失败自动回滚 · 网页管理用户和用量${C_RESET}"
     ui_blank
 }
 

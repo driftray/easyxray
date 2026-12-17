@@ -248,7 +248,8 @@ echo "0000000000000000000000000000000000000000000000000000000000000000  easyxray
 check "SHA256 不符时拒绝更新" bash -c "! EZ_HOME=${P} EZ_RELEASE_BASE=file://${REL} bash ${P}/easyxray update 9.9.9"
 check "拒绝更新后程序没有变化" cmp -s "${HERE}/lib/common.sh" "${P}/lib/common.sh"
 cp "${REL}/good.sha256" "${REL}/easyxray.tar.gz.sha256"
-up 9.9.9 >/dev/null 2>&1
+(umask 077 && up 9.9.9 >/dev/null 2>&1)
+check "umask 较严时，更新后的程序目录普通用户也能进入" bash -c "[[ \$(stat -c %a ${P} 2>/dev/null || stat -f %Lp ${P}) == 755 ]]"
 check "更新后是新版本" grep -q '^EZ_VERSION=9.9.9' "${P}/lib/common.sh"
 check "更新保留 bin/ 里的 Xray" test -f "${P}/bin/marker"
 check "更新删除 git clone 留下的 .git" test ! -e "${P}/.git"
@@ -348,6 +349,36 @@ if command -v node >/dev/null 2>&1 && node -e 'require("node:sqlite")' 2>/dev/nu
     x worker save-usage >/dev/null 2>&1
     check "用量文件损坏后能重新开始" bash -c "$(declare -f usage); R=${R}; usage '[10,20]'"
     cp "${R}/usage.ok" "${R}/etc/easyxray/usage.json"
+    # 从管理页面升级：用程序的副本，不碰源码目录
+    UP="${R}/webup" UREL="${R}/webrel"
+    mkdir -p "${UP}/bin" "${UREL}/src"
+    (cd "${HERE}" && tar --exclude .git --exclude tests --exclude tools -cf - .) | tee >(tar -xf - -C "${UREL}/src") | tar -xf - -C "${UP}"
+    perl -pi -e 's/^EZ_VERSION=.*/EZ_VERSION=0.0.1/' "${UP}/lib/common.sh"
+    perl -pi -e 's/^EZ_VERSION=.*/EZ_VERSION=0.0.2/' "${UREL}/src/lib/common.sh"
+    (cd "${UREL}/src" && tar -czf ../easyxray.tar.gz .)
+    echo "$(printf '%064d' 0)  easyxray.tar.gz" >"${UREL}/easyxray.tar.gz.sha256"
+    ux() { EZ_HOME="${UP}" EZ_RELEASE_BASE="file://${UREL}" EZ_TEST_LATEST=0.0.2 EZ_TEST_UPGRADE=1 bash "${UP}/easyxray" "$@"; }
+    upgrade() { wstate ".agents[\"${sid}\"] | $1"; }
+    ux worker sync >/dev/null 2>&1
+    adm server-refresh '{}' >/dev/null
+    if upgrade .outdated >/dev/null 2>&1; then
+        ux worker upgrade off >/dev/null 2>&1
+        check "关闭后管理页面不能升级" bash -c "$(declare -f wstate upgrade adm); W=${W} sid=${sid}; upgrade '.canUpgrade | not' && adm agent-upgrade '{}' | grep -q error"
+        ux worker upgrade on >/dev/null 2>&1
+        adm agent-upgrade '{}' >/dev/null
+        ux worker sync >/dev/null 2>&1
+        check "从管理页面升级：校验失败时不更新，上报原因" bash -c "$(declare -f wstate upgrade); W=${W} sid=${sid}; upgrade '.upgrade == \"failed\" and (.upgradeError | contains(\"SHA256\")) and .version == \"0.0.1\"' && grep -q '^EZ_VERSION=0.0.1' ${UP}/lib/common.sh"
+        (cd "${UREL}" && shasum -a 256 easyxray.tar.gz >easyxray.tar.gz.sha256)
+        ux worker sync >/dev/null 2>&1
+        check "失败后不会自己重试" grep -q '^EZ_VERSION=0.0.1' "${UP}/lib/common.sh"
+        adm agent-upgrade '{}' >/dev/null
+        ux worker sync >/dev/null 2>&1
+        check "从管理页面升级：完成后上报新版本" bash -c "$(declare -f wstate upgrade); W=${W} sid=${sid}; upgrade '.upgrade == \"\" and .version == \"0.0.2\"' && grep -q '^EZ_VERSION=0.0.2' ${UP}/lib/common.sh"
+        check "升级后用户不变，配置有效" bash -c "[[ '$(managed)' == '[\"li@xray.fake\",\"wang@xray.fake\"]' ]] && jq -e . ${C}"
+    else
+        echo "  跳过：Worker 查不到最新版本（没有网络）"
+    fi
+    x worker sync >/dev/null 2>&1
     check "由 Worker 管理的用户不能在本机删除" bash -c "! bash ${HERE}/easyxray user del wang@xray.fake"
     uid=$(wstate -r '.users[] | select(.name == "li") | .id')
     adm user-del "{\"id\":\"${uid}\"}" >/dev/null

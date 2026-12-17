@@ -7,7 +7,9 @@
 
 # 最新发布的版本号（不带 v）：读 releases/latest 的跳转地址，不调用 GitHub API，避免频率限制
 # releases/latest 不包括预发布版本。参数为仓库，例如 "${EZ_REPO}"
+# 测试时可以用 EZ_TEST_LATEST 指定版本
 latest_release() {
+    [[ -z "${EZ_TEST_LATEST:-}" ]] || { printf '%s\n' "${EZ_TEST_LATEST}"; return 0; }
     curl -fsSI -o /dev/null -w '%{redirect_url}' --max-time 15 "https://github.com/$1/releases/latest" |
         sed -n 's#.*/tag/v\{0,1\}##p'
 }
@@ -64,8 +66,8 @@ ez_update() {
     info "更新 easyxray：${EZ_VERSION} → ${version}"
     tmp=$(mktemp -d)
     base=${EZ_RELEASE_BASE:-https://github.com/${EZ_REPO}/releases/download/v${version}}
-    if ! curl -fsSL --retry 2 -o "${tmp}/easyxray.tar.gz" "${base}/easyxray.tar.gz" ||
-        ! curl -fsSL --retry 2 -o "${tmp}/easyxray.tar.gz.sha256" "${base}/easyxray.tar.gz.sha256"; then
+    if ! curl -fsSL --retry 2 --connect-timeout 20 --max-time 300 -o "${tmp}/easyxray.tar.gz" "${base}/easyxray.tar.gz" ||
+        ! curl -fsSL --retry 2 --connect-timeout 20 --max-time 300 -o "${tmp}/easyxray.tar.gz.sha256" "${base}/easyxray.tar.gz.sha256"; then
         rm -rf "${tmp}"
         die "下载失败：${base}/easyxray.tar.gz"
     fi
@@ -80,6 +82,9 @@ ez_update() {
         die "压缩包内容不正确，没有做任何修改"
     fi
 
+    # Xray 用普通用户运行，要能进入程序目录；umask 较严时（例如 077）新建的目录只有 root 能进
+    chmod 755 "${tmp}/new"
+
     # 新程序先复制到 EZ_HOME 旁边（同一文件系统），再改名换上；新程序生成的配置无法通过校验时换回旧程序
     ez_lock
     rm -rf "${EZ_HOME}.new"
@@ -91,7 +96,7 @@ ez_update() {
     if state_exists && ! "${EZ_HOME}/easyxray" apply; then
         program_swap "${EZ_HOME}.prev" "${EZ_HOME}.failed" && rm -rf "${EZ_HOME}.failed"
         "${EZ_HOME}/easyxray" apply >/dev/null 2>&1
-        die "新版本生成的配置没有通过校验，已换回 ${EZ_VERSION}"
+        die "新版本的配置没有通过校验，或者没有正常启动，已换回 ${EZ_VERSION}"
     fi
     ok "已更新到 easyxray ${version}（上一版保留在 ${EZ_HOME}.prev）"
 }

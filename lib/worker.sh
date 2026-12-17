@@ -4,12 +4,15 @@
 #         唤醒请求里没有任何内容，用户名单由这台服务器用自己的密钥去 Worker 取
 #   同步：上报由 Worker 管理的用户和他们的节点，取回应有的名单，不一致时增删，再上报一次
 #   用量：每次同步和停止 Xray 之前（包括服务器重启、证书续期）读取统计，累加到 usage.json，上报累计值，由 Worker 算出每天的用量
-#   只增删带 managed 标记的用户，本机自己建的用户不动。状态在 .worker（url、key、wakeToken）
+#   升级：在管理页面点「升级」后，同步时会收到一个编号，随后运行 ezx update 并上报结果。
+#         Worker 只能让它升级到官方仓库的最新版本，不能指定版本、下载地址或命令；可以用 ezx worker upgrade off 关闭
+#   只增删带 managed 标记的用户，本机自己建的用户不动。状态在 .worker（url、key、wakeToken、upgrade）
 
 # 唤醒日志由 Nginx 主进程（root）打开，放在只有 root 能写的目录，不放在 Xray 服务用户的日志目录
 EZ_WAKE=${EZ_ETC}/wake
 EZ_WORKER_STATUS=${EZ_ETC}/worker-status.json
 EZ_USAGE=${EZ_ETC}/usage.json
+EZ_UPGRADE=${EZ_ETC}/upgrade.json
 EZ_WORKER_UNIT=/etc/systemd/system/easyxray-worker
 EZ_WORKER_DROPIN=/etc/systemd/system/easyxray.service.d
 # 本机的 Xray 接口，只在接入 Worker 后开启，用来在线添加用户、读取用量
@@ -182,6 +185,68 @@ worker_usage_prune() {
     rm -f "${tmp}"
 }
 
+# ---------- 升级 ----------
+
+worker_upgrade_allowed() { jq -e '.worker.upgrade != false' "${EZ_STATE}" >/dev/null; }
+
+# 记录最近一次由管理页面发起的升级：编号、状态（running、done、failed）、失败原因
+worker_upgrade_save() {
+    (umask 077 && jq -nc --arg id "$1" --arg s "$2" --arg e "${3:-}" '{id: $id, state: $s, error: $e[0:200]}' >"${EZ_UPGRADE}.new") &&
+        mv -f "${EZ_UPGRADE}.new" "${EZ_UPGRADE}"
+}
+
+# 上报的内容：{allowed, id, state, error}。记录是正在升级、实际已经没有在运行时（例如中途重启了服务器），算作失败
+worker_upgrade_report() {
+    local allowed=false
+    worker_upgrade_allowed && allowed=true
+    if ! no_system && jq -e '.state == "running"' "${EZ_UPGRADE}" >/dev/null 2>&1 && ! systemctl is-active --quiet easyxray-upgrade; then
+        worker_upgrade_save "$(jq -r .id "${EZ_UPGRADE}")" failed "升级中断，请在服务器上运行 ezx update"
+    fi
+    jq -c --argjson a "${allowed}" '. + {allowed: $a}' "${EZ_UPGRADE}" 2>/dev/null || printf '{"allowed":%s}' "${allowed}"
+}
+
+# 收到新的编号后开始升级。放在单独的服务里运行，升级过程中会重新生成配置，不能依附于同步服务
+worker_upgrade_start() {
+    local id=$1
+    [[ "${id}" =~ ^[0-9a-f]{16}$ ]] || return 0
+    worker_upgrade_allowed || return 0
+    [[ "$(jq -r .id "${EZ_UPGRADE}" 2>/dev/null)" == "${id}" ]] && return 0
+    if no_system; then
+        # 测试时只有明确要求才升级，避免替换源码目录
+        [[ -n "${EZ_TEST_UPGRADE:-}" ]] || return 0
+        worker_upgrade_save "${id}" running
+        "${EZ_HOME}/easyxray" worker upgrade-run
+        return 0
+    fi
+    worker_upgrade_save "${id}" running
+    systemd-run --quiet --no-block --collect --unit=easyxray-upgrade --description='easyxray 升级' "${EZ_HOME}/easyxray" worker upgrade-run ||
+        worker_upgrade_save "${id}" failed "无法启动升级任务"
+}
+
+# 升级到最新版本，再用升级后的程序上报结果
+worker_upgrade_run() {
+    local id log
+    jq -e '.state == "running"' "${EZ_UPGRADE}" >/dev/null 2>&1 || die "没有需要执行的升级"
+    id=$(jq -r .id "${EZ_UPGRADE}")
+    log=$(mktemp)
+    if (ez_update) 2> >(tee "${log}" >&2); then
+        worker_upgrade_save "${id}" "done"
+    else
+        sleep 0.2 # 等 tee 写完
+        worker_upgrade_save "${id}" failed "$(sed $'s/\e\\[[0-9;]*m//g' "${log}" | grep . | tail -1)"
+    fi
+    rm -f "${log}"
+    "${EZ_HOME}/easyxray" worker sync
+}
+
+worker_upgrade_set() {
+    worker_joined || die "还没有接入 Worker"
+    ez_lock
+    state_update '.worker.upgrade = $v' --argjson v "$1"
+    if [[ "$1" == true ]]; then ok "已允许从管理页面升级"; else ok "已关闭，管理页面不能再升级这台服务器"; fi
+    worker_sync || warn "还没有通知到 Worker，会自动重试"
+}
+
 # ---------- 同步 ----------
 
 # 请求 Worker：worker_request 路径 [请求内容文件] [地址 密钥]，地址和密钥默认用已接入的，响应写到标准输出。密钥经配置文件传给 curl，不出现在进程参数里
@@ -216,8 +281,8 @@ worker_report() {
             jq -c --arg e "${email}" '{email: $e, nodes: .nodes}' "${EZ_SUB}/${token}.json"
         done < <(jq -r '.users[] | select(.managed) | [.email, .subToken] | @tsv' "${EZ_STATE}")
     } | jq -sc --arg v "${EZ_VERSION}" --arg wake "$(worker_wake_url)" --argjson c "${conflicts}" \
-        --argjson usage "$(jq -c .total "${EZ_USAGE}" 2>/dev/null || printf '{}')" \
-        '{version: $v, wake: $wake, users: ., conflicts: $c, usage: $usage}'
+        --argjson usage "$(jq -c .total "${EZ_USAGE}" 2>/dev/null || printf '{}')" --argjson up "$(worker_upgrade_report)" \
+        '{version: $v, wake: $wake, users: ., conflicts: $c, usage: $usage, upgrade: $up}'
 }
 
 # 按名单增删由 Worker 管理的用户。$1 是邮箱数组（JSON）
@@ -259,8 +324,10 @@ worker_sync_once() {
         want=$(jq -c --argjson c "${conflicts}" '. - $c' <<<"${want}")
         if [[ "${want}" == "${have}" ]]; then
             # 重名的用户有变化时再上报一次，让管理页面能显示
-            [[ "${conflicts}" == "$(jq -c .conflicts "${body}")" ]] && { rm -f "${body}"; return 0; }
-            continue
+            [[ "${conflicts}" == "$(jq -c .conflicts "${body}")" ]] || continue
+            rm -f "${body}"
+            EZ_UPGRADE_ID=$(jq -r '.upgrade // "" | strings' <<<"${resp}")
+            return 0
         fi
         EZ_WORKER_SYNCING=1 apply_change worker_users_state "${want}" || { rm -f "${body}"; return 1; }
         info "用户已更新：$(jq -r --argjson h "${have}" '. as $w | [($w - $h)[] | "添加 " + .] + [($h - $w)[] | "删除 " + .] | join("，")' <<<"${want}")"
@@ -272,7 +339,7 @@ worker_sync_once() {
 
 # 同步时又收到新的唤醒（日志变长了）就再来一轮
 worker_sync() {
-    local log="${EZ_WAKE}/wake.log" before error
+    local log="${EZ_WAKE}/wake.log" before error EZ_UPGRADE_ID=''
     ez_lock
     worker_joined || die "还没有接入 Worker"
     [[ -f "${log}" ]] && (($(wc -c <"${log}") > 65536)) && : >"${log}"
@@ -289,12 +356,13 @@ worker_sync() {
     done
     rm -f "${error}"
     worker_status_save ''
+    [[ -z "${EZ_UPGRADE_ID}" ]] || worker_upgrade_start "${EZ_UPGRADE_ID}"
 }
 
 # ---------- 接入与退出 ----------
 
 worker_join_state() {
-    state_update '.worker = {url: $url, key: $key, wakeToken: $wake}' --arg url "$1" --arg key "$2" --arg wake "$(rand_hex 32)"
+    state_update '.worker = {url: $url, key: $key, wakeToken: $wake} + (if .worker.upgrade == false then {upgrade: false} else {} end)' --arg url "$1" --arg key "$2" --arg wake "$(rand_hex 32)"
 }
 
 # 退出后，Worker 添加的用户变成本机用户，不会失效
@@ -324,7 +392,7 @@ worker_leave() {
     n=$(jq '[.users[] | select(.managed)] | length' "${EZ_STATE}")
     worker_units off
     apply_change worker_leave_state || { worker_units; return 1; }
-    rm -rf "${EZ_WORKER_STATUS}" "${EZ_USAGE}" "${EZ_USAGE}.lock" "${EZ_WAKE}"
+    rm -rf "${EZ_WORKER_STATUS}" "${EZ_USAGE}" "${EZ_USAGE}.lock" "${EZ_UPGRADE}" "${EZ_WAKE}"
     ok "已退出 Worker"
     ((n == 0)) || warn "Worker 添加的 ${n} 个用户保留在这台服务器上，不需要时用 ezx user del 删除"
 }
@@ -333,6 +401,7 @@ worker_status() {
     worker_joined || { echo "没有接入 Worker"; return 0; }
     printf '地址：%s\n由 Worker 管理的用户：%s 个\n' "$(state_get .worker.url)" "$(jq '[.users[] | select(.managed)] | length' "${EZ_STATE}")"
     printf '最近同步：%s\n' "$(worker_last_sync)"
+    printf '从管理页面升级：%s\n' "$(worker_upgrade_allowed && printf '允许' || printf '已关闭')"
 }
 
 worker_last_sync() {

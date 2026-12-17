@@ -48,6 +48,9 @@ const woken = []; // 收到唤醒请求的地址
 let fetches = 0;
 const sent = []; // 发出的 Telegram 消息
 let telegramDown = false;
+let latestRelease = '1.0.0';
+let accessJwks = [];
+let certFetches = 0;
 globalThis.fetch = async (url, opts) => {
   fetches++;
   const u = String(url);
@@ -56,6 +59,11 @@ globalThis.fetch = async (url, opts) => {
     if (u.endsWith('/getUpdates')) return Response.json({ ok: true, result: [{ message: { chat: { id: 42, first_name: '小', last_name: '明' } } }] });
     sent.push(JSON.parse(opts.body));
     return Response.json({ ok: true, result: {} });
+  }
+  if (u.startsWith('https://github.com/')) return new Response(null, { status: 302, headers: { Location: 'https://github.com/driftray/easyxray/releases/tag/v' + latestRelease } });
+  if (u === 'https://team.cloudflareaccess.com/cdn-cgi/access/certs') {
+    certFetches++;
+    return Response.json({ keys: accessJwks });
   }
   if (u.endsWith('/wake')) {
     woken.push(u);
@@ -92,7 +100,7 @@ console.log('认证');
 check('未登录访问管理页返回 401', (await req('/admin')).status === 401);
 check('密码错误返回 401', (await req('/admin', { headers: { Authorization: 'Basic ' + btoa('admin:wrong') } })).status === 401);
 const page = await req('/admin', { headers: { Authorization: auth } });
-check('密码正确能打开管理页', page.status === 200 && (await page.text()).includes('easyxray 合并订阅'));
+check('密码正确能打开管理页', page.status === 200 && (await page.text()).includes('easyxray 管理'));
 check('管理页禁止被嵌入', page.headers.get('X-Frame-Options') === 'DENY');
 check('不带 X-Requested-With 的 POST 被拒绝', (await post('server-add', { name: 'x', url: 'https://x' }, { 'X-Requested-With': '' })).status === 403);
 check('没设密码时管理页关闭', (await worker.fetch(new Request(ORIGIN + '/admin'), { EZX: env.EZX }, ctx)).status === 503);
@@ -424,6 +432,112 @@ clock += 500 * 24 * 3600 * 1000;
 await cron();
 check('很久以前的每日用量会清理，累计保留', env.DB.sql.prepare('SELECT COUNT(*) AS n FROM usage_daily').get().n === 0 && (await userNamed('chen')).usage.total === 0.5 * GB);
 Date.now = realNow;
+
+console.log('从管理页面升级');
+{
+  const uenv = { EZX: new MemKV(), DB: new MemD1(), ADMIN_PASSWORD: 'pw', TEST_CONNECT };
+  const bg = [];
+  const uctx = { waitUntil: (p) => bg.push(p) };
+  const go = (path, opts) => worker.fetch(new Request('https://sub.example.com' + path, opts), uenv, uctx);
+  const upost = (a, b) => go('/admin/api/' + a, { method: 'POST', headers: { Authorization: 'Basic ' + btoa('a:pw'), 'X-Requested-With': 'easyxray' }, body: JSON.stringify(b || {}) });
+  const ust = async () => (await go('/admin/api/state', { headers: { Authorization: 'Basic ' + btoa('a:pw') } })).json();
+  const hosts = ['a', 'b', 'c'];
+  for (const h of hosts) await upost('server-add', { name: h, url: 'https://' + h + '.example.com/s/' + h.repeat(32) + '/json' });
+  const ids = (await ust()).servers.map((s) => s.id);
+  const keys = [];
+  for (const id of ids) keys.push((await (await upost('agent-key', { id })).json()).key);
+  const ver = ['1.0.0', '1.0.0', '1.0.0'];
+  const sync = async (i, up) => (await go('/agent/sync', { method: 'POST', headers: { Authorization: 'Bearer ' + keys[i] }, body: JSON.stringify({ version: ver[i], wake: 'https://' + hosts[i] + '.example.com/s/' + 'f'.repeat(32) + '/wake', users: [], conflicts: [], upgrade: { allowed: true, ...up } }) })).json();
+  const ucron = () => worker.scheduled({}, uenv, uctx);
+  const wokenHosts = async () => {
+    await Promise.all(bg.splice(0));
+    return woken.splice(0).map((u) => new URL(u).host[0]).join('');
+  };
+  const states = async () => ids.map((id, i, _) => id).map(((s) => (id) => s.agents[id].upgrade)(await ust())).join();
+  for (const i of [0, 1, 2]) await sync(i);
+  await ucron();
+  check('已经是最新版本时不能升级', (await upost('agent-upgrade')).status === 400);
+  latestRelease = '1.0.10';
+  await upost('server-refresh');
+  let u = await ust();
+  check('刷新后发现新版本', u.latest === '1.0.10' && ids.every((id) => u.agents[id].outdated));
+  await wokenHosts();
+  check('没有点升级时不下发编号', (await sync(0)).upgrade === undefined);
+  await upost('agent-upgrade');
+  check('全部升级时先通知第一台，其余排队', (await wokenHosts()) === 'a' && (await states()) === 'sent,queued,queued');
+  check('不能重复发起', (await upost('agent-upgrade')).status === 400);
+  const up1 = (await sync(0)).upgrade;
+  check('只下发编号，不带版本和地址', /^[0-9a-f]{16}$/.test(up1) && JSON.stringify(Object.keys(await sync(0)).sort()) === '["ok","upgrade","users"]');
+  check('排队的服务器来同步时不会开始升级', (await sync(1)).upgrade === undefined);
+  await sync(0, { id: up1, state: 'running' });
+  check('升级中一直等待结果', (await states()) === 'sent,queued,queued');
+  await sync(0, { id: 'e'.repeat(16), state: 'done' });
+  check('以前的升级结果不算数', (await states()) === 'sent,queued,queued');
+  ver[0] = '1.0.10';
+  check('完成后不再下发，接着通知下一台', (await sync(0, { id: up1, state: 'done' })).upgrade === undefined && (await wokenHosts()) === 'b' && (await states()) === ',sent,queued');
+  const up2 = (await sync(1)).upgrade;
+  await sync(1, { id: up2, state: 'failed', error: '下载失败' });
+  u = await ust();
+  check('失败后显示原因，后面的不再升级', (await states()) === ',failed,stopped' && u.agents[ids[1]].upgradeError === '下载失败' && (await wokenHosts()) === '');
+  await ucron();
+  check('停下后定时任务也不会继续', (await states()) === ',failed,stopped');
+  await upost('agent-upgrade', { id: ids[2] });
+  check('可以单独升级一台', (await wokenHosts()) === 'c' && (await states()) === ',failed,sent');
+  await ucron();
+  check('没有收到通知时由定时任务重新通知', (await wokenHosts()) === 'c');
+  const t0 = Date.now;
+  Date.now = () => t0() + 21 * 60 * 1000;
+  await ucron();
+  Date.now = t0;
+  check('太久没有结果算失败', (await states()) === ',failed,failed');
+  await sync(2, { allowed: false });
+  check('服务器关闭后不能从页面升级', !(await ust()).agents[ids[2]].canUpgrade && (await upost('agent-upgrade', { id: ids[2] })).status === 400);
+  await sync(2);
+  await upost('agent-upgrade', { id: ids[2] });
+  check('通知后才关闭的，算失败并说明原因', (await sync(2, { allowed: false })).upgrade === undefined && (await ust()).agents[ids[2]].upgradeError.includes('不允许'));
+}
+
+console.log('Cloudflare Access 登录');
+{
+  const alg = { name: 'RSASSA-PKCS1-v1_5', modulusLength: 2048, publicExponent: new Uint8Array([1, 0, 1]), hash: 'SHA-256' };
+  const pair = async (kid) => {
+    const k = await crypto.subtle.generateKey(alg, true, ['sign', 'verify']);
+    return { kid, priv: k.privateKey, jwk: { ...(await crypto.subtle.exportKey('jwk', k.publicKey)), kid } };
+  };
+  const b64 = (x) => Buffer.from(x).toString('base64url');
+  const good = await pair('k1');
+  const other = await pair('k1');
+  accessJwks = [good.jwk];
+  const nowS = Math.floor(Date.now() / 1000);
+  const claims = { iss: 'https://team.cloudflareaccess.com', aud: ['aud1'], email: 'alice@example.com', iat: nowS, nbf: nowS, exp: nowS + 3600 };
+  const jwt = async (c, k = good, head = { alg: 'RS256', kid: k.kid }) => {
+    const body = b64(JSON.stringify(head)) + '.' + b64(JSON.stringify({ ...claims, ...c }));
+    return body + '.' + b64(await crypto.subtle.sign('RSASSA-PKCS1-v1_5', k.priv, Buffer.from(body)));
+  };
+  const aenv = { EZX: new MemKV(), ADMIN_PASSWORD: 'pw', ACCESS_TEAM: 'team', ACCESS_AUD: 'aud1' };
+  const open = async (token, e = aenv, path = '/admin', headers = {}) => (await worker.fetch(new Request('https://sub.example.com' + path, { headers: { ...(token && { 'Cf-Access-Jwt-Assertion': token }), ...headers } }), e, { waitUntil() {} })).status;
+  const valid = await jwt({});
+  check('Access 登录后可以打开页面和接口', (await open(valid)) === 200 && (await open(valid, aenv, '/admin/api/state')) === 200);
+  check('团队域名的几种写法都可以', (await open(valid, { ...aenv, ACCESS_TEAM: 'team.cloudflareaccess.com' })) === 200 && (await open(valid, { ...aenv, ACCESS_TEAM: 'https://team.cloudflareaccess.com/' })) === 200);
+  check('公钥有缓存', certFetches === 1);
+  check('没有经过 Access 时拒绝，密码也不行', (await open('')) === 403 && (await open('', aenv, '/admin', { Authorization: 'Basic ' + btoa('a:pw') })) === 403);
+  check('伪造的签名被拒绝', (await open(await jwt({}, other))) === 403);
+  const parts = valid.split('.');
+  check('改过内容的凭证被拒绝', (await open([parts[0], b64(JSON.stringify({ ...claims, exp: nowS + 99999 })), parts[2]].join('.'))) === 403);
+  check('不接受 none 算法', (await open(b64('{"alg":"none","kid":"k1"}') + '.' + parts[1] + '.')) === 403);
+  check('其他应用的凭证被拒绝', (await open(await jwt({ aud: ['aud2'] }))) === 403);
+  check('其他团队的凭证被拒绝', (await open(await jwt({ iss: 'https://evil.cloudflareaccess.com' }))) === 403);
+  check('过期的凭证被拒绝', (await open(await jwt({ exp: nowS - 1 }))) === 403 && (await open(await jwt({ exp: undefined }))) === 403);
+  check('乱写的凭证被拒绝', (await open('a.b.c')) === 403);
+  check('只设置一个变量时关闭页面', (await open(valid, { ...aenv, ACCESS_AUD: '' })) === 503 && (await open(valid, { ...aenv, ACCESS_TEAM: '' })) === 503);
+  const rotated = await pair('k2');
+  accessJwks = [good.jwk, rotated.jwk];
+  const t0 = Date.now;
+  Date.now = () => t0() + 2 * 60 * 1000;
+  check('公钥更换后自动获取新的', (await open(await jwt({}, rotated))) === 200);
+  Date.now = t0;
+  check('订阅地址不受 Access 影响', (await open('', aenv, '/s/' + '0'.repeat(32))) === 404);
+}
 
 console.log('\n通过 ' + pass + '，失败 ' + fail);
 process.exit(fail === 0 ? 0 : 1);

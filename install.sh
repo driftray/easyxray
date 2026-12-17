@@ -196,6 +196,7 @@ tar -xzf "${tmp}/easyxray.tar.gz" -C "${tmp}/new" --no-same-owner && [[ -f "${tm
 
 # 程序目录已经存在时（例如保留配置卸载后），替换除 bin/（Xray）以外的文件
 mkdir -p "${HOME_DIR}"
+chmod 755 "${HOME_DIR}" "${tmp}/new" # Xray 用普通用户运行，要能进入程序目录
 find "${HOME_DIR}" -mindepth 1 -maxdepth 1 ! -name bin -exec rm -rf {} +
 cp -a "${tmp}/new/." "${HOME_DIR}/"
 chmod 755 "${HOME_DIR}/easyxray"

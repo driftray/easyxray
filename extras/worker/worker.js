@@ -2,9 +2,11 @@
 //
 // 从几台 easyxray 服务器的 JSON 订阅（https://域名/s/令牌/json）拉取节点，按每个人允许的协议和服务器过滤，
 // 节点名改成「服务器名_协议」，再输出通用订阅（/s/令牌）和 mihomo 订阅（/s/令牌/mihomo）。
-// 管理网页在 /admin，用 HTTP Basic 认证（密码是 Worker 的加密变量 ADMIN_PASSWORD），建议再用 Cloudflare Access 保护。
+// 管理网页在 /admin，两种登录方式：
+//   Cloudflare Access（推荐）：变量 ACCESS_TEAM（团队域名）和 ACCESS_AUD（应用的 AUD 标记），只接受 Access 签发的登录凭证，不再使用密码；
+//   密码：加密变量 ADMIN_PASSWORD，HTTP Basic 认证。
 //
-// 需要的绑定：KV 命名空间，变量名 EZX（保存配置和各服务器最近一次拉到的节点）；加密变量 ADMIN_PASSWORD。
+// 需要的绑定：KV 命名空间，变量名 EZX（保存配置和各服务器最近一次拉到的节点）。
 // 可选：Cron 触发器（每 5 分钟）检查服务器、刷新节点；加密变量 TELEGRAM_BOT_TOKEN 用来发掉线通知；
 // D1 数据库，变量名 DB：统一管理用户。在页面上添加用户、勾选服务器，接入的服务器自动建好同名用户，并把节点和用量报上来（/agent/）。
 // 部署方法见同目录的 README.md。
@@ -25,6 +27,9 @@ const CRON_REFRESH_MS = 29 * 60 * 1000; // 定时任务每次都检查服务器�
 const ALERT_AFTER = 2; // 连续几次检查失败才通知
 const USER_DOMAIN = '@xray.fake'; // 服务器上的用户是「用户名@xray.fake」
 const MAX_REPORT = 4 * 1024 * 1024;
+const RELEASES_URL = 'https://github.com/driftray/easyxray/releases/latest';
+const LATEST_MS = 6 * 60 * 60 * 1000; // 多久检查一次 easyxray 新版本
+const UPGRADE_TIMEOUT_MS = 20 * 60 * 1000; // 通知升级后多久没有结果算失败
 const TEST_URL = 'https://www.gstatic.com/generate_204';
 
 export default {
@@ -36,7 +41,7 @@ export default {
     }
   },
   async scheduled(event, env, ctx) {
-    await Promise.all([monitor(env), maintainUsers(env)]);
+    await Promise.all([monitor(env), maintainUsers(env), checkLatest(env, false)]);
   },
 };
 
@@ -47,7 +52,7 @@ async function route(req, env, ctx) {
   if (m && (req.method === 'GET' || req.method === 'HEAD')) {
     return subscription(env, m[1], Boolean(m[2]));
   }
-  if (path === '/agent/ping' || path === '/agent/sync') return agent(req, env, path);
+  if (path === '/agent/ping' || path === '/agent/sync') return agent(req, env, ctx, path);
   if (path === '/admin' || path.startsWith('/admin/')) {
     const denied = await checkAuth(req, env);
     if (denied) return denied;
@@ -60,8 +65,13 @@ async function route(req, env, ctx) {
 // ---------- 认证 ----------
 
 async function checkAuth(req, env) {
-  if (!env.ADMIN_PASSWORD) return text('还没有设置加密变量 ADMIN_PASSWORD，管理页面已关闭', 503);
   if (!env.EZX) return text('还没有绑定 KV 命名空间（变量名 EZX）', 503);
+  if (env.ACCESS_TEAM || env.ACCESS_AUD) {
+    if (!env.ACCESS_TEAM || !env.ACCESS_AUD) return text('变量 ACCESS_TEAM 和 ACCESS_AUD 需要同时设置，管理页面已关闭', 503);
+    const error = await accessError(req, env);
+    return error ? text('没有通过 Cloudflare Access 登录：' + error, 403) : null;
+  }
+  if (!env.ADMIN_PASSWORD) return text('还没有设置登录方式（ACCESS_TEAM 和 ACCESS_AUD，或加密变量 ADMIN_PASSWORD），管理页面已关闭', 503);
   const header = req.headers.get('Authorization') || '';
   let password = '';
   if (header.startsWith('Basic ')) {
@@ -77,6 +87,44 @@ async function checkAuth(req, env) {
     status: 401,
     headers: { 'WWW-Authenticate': 'Basic realm="easyxray", charset="UTF-8"', 'Content-Type': 'text/plain; charset=utf-8' },
   });
+}
+
+// Access 的登录凭证（JWT）：核对签名、签发者、应用和有效期。返回错误原因，空为通过。
+// 只看有没有 Access 的请求头不够：Access 被关掉或路径配错时，任何人都可以自己带上这个请求头
+async function accessError(req, env) {
+  const team = 'https://' + String(env.ACCESS_TEAM).trim().replace(/^https:\/\//, '').replace(/\/+$/, '').replace(/^([^.]+)$/, '$1.cloudflareaccess.com');
+  const parts = (req.headers.get('Cf-Access-Jwt-Assertion') || '').split('.');
+  if (parts.length !== 3) return '请求没有经过 Access，请检查 Access 应用的域名和路径';
+  const bytes = (s) => Uint8Array.from(atob(s.replace(/-/g, '+').replace(/_/g, '/')), (c) => c.charCodeAt(0));
+  try {
+    const [head, claims] = parts.slice(0, 2).map((p) => JSON.parse(new TextDecoder().decode(bytes(p))));
+    if (head.alg !== 'RS256') return '签名算法不正确';
+    const key = await accessKey(team, String(head.kid));
+    if (!key || !(await crypto.subtle.verify('RSASSA-PKCS1-v1_5', key, bytes(parts[2]), new TextEncoder().encode(parts[0] + '.' + parts[1])))) return '签名不正确';
+    const now = Date.now() / 1000;
+    if (claims.iss !== team) return '团队域名不一致';
+    if (![].concat(claims.aud).includes(String(env.ACCESS_AUD).trim())) return 'AUD 标记不一致';
+    if (!(claims.exp > now) || claims.nbf > now + 60) return '登录已过期，请刷新页面';
+    return '';
+  } catch (e) {
+    return '凭证无法验证';
+  }
+}
+
+// Access 的公钥，约 6 周更换一次。缓存 1 小时；遇到不认识的编号时重新获取，每分钟最多一次
+const accessKeys = { team: '', at: 0, keys: new Map() };
+async function accessKey(team, kid) {
+  const age = Date.now() - accessKeys.at;
+  if (accessKeys.team !== team || age > 60 * 60 * 1000 || (!accessKeys.keys.has(kid) && age > 60 * 1000)) {
+    const res = await fetch(team + '/cdn-cgi/access/certs', { signal: AbortSignal.timeout(FETCH_TIMEOUT_MS) });
+    if (!res.ok) throw new Error('HTTP ' + res.status);
+    const keys = new Map();
+    for (const k of (await res.json()).keys) {
+      keys.set(k.kid, await crypto.subtle.importKey('jwk', { kty: k.kty, n: k.n, e: k.e }, { name: 'RSASSA-PKCS1-v1_5', hash: 'SHA-256' }, false, ['verify']));
+    }
+    Object.assign(accessKeys, { team, at: Date.now(), keys });
+  }
+  return accessKeys.keys.get(kid);
 }
 
 // 比较两段文字的 SHA-256，避免按字符比较泄露时间差
@@ -156,7 +204,7 @@ async function saveNodes(env, server, old, got) {
 const SCHEMA = [
   "CREATE TABLE IF NOT EXISTS users (id TEXT PRIMARY KEY, name TEXT NOT NULL UNIQUE, note TEXT NOT NULL, token TEXT NOT NULL UNIQUE, enabled INTEGER NOT NULL, protocols TEXT, expires_at INTEGER, reminded TEXT NOT NULL DEFAULT '', created_at INTEGER NOT NULL)",
   'CREATE TABLE IF NOT EXISTS user_servers (user_id TEXT NOT NULL, server_id TEXT NOT NULL, PRIMARY KEY (user_id, server_id))',
-  "CREATE TABLE IF NOT EXISTS agents (server_id TEXT PRIMARY KEY, key_hash TEXT NOT NULL UNIQUE, wake_url TEXT NOT NULL DEFAULT '', reported TEXT NOT NULL DEFAULT '[]', conflicts TEXT NOT NULL DEFAULT '[]', version TEXT NOT NULL DEFAULT '', last_seen INTEGER NOT NULL DEFAULT 0)",
+  "CREATE TABLE IF NOT EXISTS agents (server_id TEXT PRIMARY KEY, key_hash TEXT NOT NULL UNIQUE, wake_url TEXT NOT NULL DEFAULT '', reported TEXT NOT NULL DEFAULT '[]', conflicts TEXT NOT NULL DEFAULT '[]', version TEXT NOT NULL DEFAULT '', last_seen INTEGER NOT NULL DEFAULT 0, can_upgrade INTEGER NOT NULL DEFAULT 0, upgrade_state TEXT NOT NULL DEFAULT '', upgrade_id TEXT NOT NULL DEFAULT '', upgrade_error TEXT NOT NULL DEFAULT '', upgrade_at INTEGER NOT NULL DEFAULT 0)",
   'CREATE TABLE IF NOT EXISTS user_nodes (server_id TEXT NOT NULL, name TEXT NOT NULL, nodes TEXT NOT NULL, updated_at INTEGER NOT NULL, PRIMARY KEY (server_id, name))',
   'CREATE TABLE IF NOT EXISTS usage_last (server_id TEXT NOT NULL, name TEXT NOT NULL, user_id TEXT NOT NULL, epoch TEXT NOT NULL, up INTEGER NOT NULL, down INTEGER NOT NULL, total_up INTEGER NOT NULL, total_down INTEGER NOT NULL, used_at INTEGER NOT NULL, PRIMARY KEY (server_id, name))',
   'CREATE TABLE IF NOT EXISTS usage_daily (day TEXT NOT NULL, user_id TEXT NOT NULL, server_id TEXT NOT NULL, up INTEGER NOT NULL, down INTEGER NOT NULL, PRIMARY KEY (day, user_id, server_id))',
@@ -197,7 +245,7 @@ async function wantedUsers(d, serverId) {
 }
 
 // 服务器用自己的密钥来同步：报上实际有的用户和节点，取回应有的名单
-async function agent(req, env, path) {
+async function agent(req, env, ctx, path) {
   const m = (req.headers.get('Authorization') || '').match(/^Bearer ([0-9a-f]{64})$/);
   if (!env.DB || !env.EZX || !m) return json({ error: '未授权' }, 401);
   const d = await db(env);
@@ -221,17 +269,19 @@ async function agent(req, env, path) {
   const conflicts = (Array.isArray(body.conflicts) ? body.conflicts : []).map(userName).filter(Boolean);
 
   // 唤醒地址必须在这台服务器自己的域名上，避免拿到密钥的人让 Worker 去访问别的地址
-  const server = (await loadConfig(env)).servers.find((s) => s.id === a.server_id);
+  const cfg = await loadConfig(env);
+  const server = cfg.servers.find((s) => s.id === a.server_id);
   const wake = String(body.wake || '');
   const wakeOk = server && /^https:\/\/[^/\s]+\/s\/[0-9a-f]{32}\/wake$/.test(wake) && new URL(wake).host === new URL(server.url).host;
 
   // 只写有变化的内容，节省 D1 写入次数
   const old = new Map((await rows(d.prepare('SELECT name, nodes FROM user_nodes WHERE server_id = ?').bind(a.server_id))).map((x) => [x.name, x.nodes]));
   const now = Date.now();
+  const up = body.upgrade && typeof body.upgrade === 'object' ? body.upgrade : {};
   const batch = [
     d
-      .prepare('UPDATE agents SET wake_url = ?, reported = ?, conflicts = ?, version = ?, last_seen = ? WHERE server_id = ?')
-      .bind(wakeOk ? wake : '', JSON.stringify([...reported.keys()].sort()), JSON.stringify(conflicts.sort()), String(body.version || '').slice(0, 20), now, a.server_id),
+      .prepare('UPDATE agents SET wake_url = ?, reported = ?, conflicts = ?, version = ?, last_seen = ?, can_upgrade = ? WHERE server_id = ?')
+      .bind(wakeOk ? wake : '', JSON.stringify([...reported.keys()].sort()), JSON.stringify(conflicts.sort()), String(body.version || '').slice(0, 20), now, up.allowed === true ? 1 : 0, a.server_id),
   ];
   for (const [name, nodes] of reported) {
     if (old.get(name) !== nodes) batch.push(d.prepare('INSERT OR REPLACE INTO user_nodes (server_id, name, nodes, updated_at) VALUES (?, ?, ?, ?)').bind(a.server_id, name, nodes, now));
@@ -239,7 +289,80 @@ async function agent(req, env, path) {
   for (const name of old.keys()) if (!reported.has(name)) batch.push(d.prepare('DELETE FROM user_nodes WHERE server_id = ? AND name = ?').bind(a.server_id, name));
   batch.push(...(await usageWrites(d, a.server_id, body.usage, userName, now)));
   await d.batch(batch);
-  return json({ ok: true, users: (await wantedUsers(d, a.server_id)).map((n) => n + USER_DOMAIN) });
+  const upgrade = await upgradeResult(env, ctx, d, cfg, a, up);
+  return json({ ok: true, users: (await wantedUsers(d, a.server_id)).map((n) => n + USER_DOMAIN), ...(upgrade && { upgrade }) });
+}
+
+// ---------- 升级 easyxray ----------
+//
+// 只告诉服务器「可以升级了」和一个编号，版本和下载地址由服务器自己决定（官方仓库的最新版本）。
+// agents.upgrade_state：queued 排队，sent 已通知，failed 失败，stopped 因前一台失败而没有升级，空为没有。
+// 一次只升级一台，有一台失败就不再继续。
+
+// 处理服务器报上来的升级结果。还没有结果时返回编号，让服务器（再次）确认要升级
+async function upgradeResult(env, ctx, d, cfg, a, up) {
+  if (a.upgrade_state !== 'sent') return '';
+  const mine = up.id === a.upgrade_id;
+  if (mine && up.state === 'done') {
+    await d.prepare("UPDATE agents SET upgrade_state = '' WHERE server_id = ?").bind(a.server_id).run();
+    const next = await nextUpgrade(d, cfg);
+    if (next) ctx.waitUntil(wake(env, [next]));
+    return '';
+  }
+  const error = up.allowed !== true ? '这台服务器不允许从管理页面升级' : mine && up.state === 'failed' ? String(up.error || '升级失败').slice(0, 200) : '';
+  if (!error) return a.upgrade_id;
+  await failUpgrade(d, a.server_id, error);
+  return '';
+}
+
+async function failUpgrade(d, serverId, error) {
+  await d.batch([
+    d.prepare("UPDATE agents SET upgrade_state = 'failed', upgrade_error = ? WHERE server_id = ?").bind(error, serverId),
+    d.prepare("UPDATE agents SET upgrade_state = 'stopped' WHERE upgrade_state = 'queued'"),
+  ]);
+}
+
+// 没有正在升级的服务器时，从排队的里面取下一台，返回它的 id
+async function nextUpgrade(d, cfg) {
+  const queued = (await rows(d.prepare("SELECT server_id FROM agents WHERE upgrade_state = 'queued'"))).map((a) => a.server_id);
+  const next = cfg.servers.find((s) => queued.includes(s.id));
+  if (!next) return '';
+  const id = randomHex(16);
+  // 条件写在同一条语句里，两个请求同时到来时也只会有一台
+  await d.prepare("UPDATE agents SET upgrade_state = 'sent', upgrade_id = ?, upgrade_error = '', upgrade_at = ? WHERE server_id = ? AND upgrade_state = 'queued' AND NOT EXISTS (SELECT 1 FROM agents WHERE upgrade_state = 'sent')").bind(id, Date.now(), next.id).run();
+  return (await d.prepare('SELECT 1 FROM agents WHERE upgrade_id = ?').bind(id).first()) ? next.id : '';
+}
+
+// 定时任务：太久没有结果的算失败；返回需要再次唤醒的服务器
+async function maintainUpgrades(d, cfg) {
+  const sent = await d.prepare("SELECT server_id, upgrade_at FROM agents WHERE upgrade_state = 'sent'").first();
+  if (sent && Date.now() - sent.upgrade_at > UPGRADE_TIMEOUT_MS) {
+    await failUpgrade(d, sent.server_id, '20 分钟内没有结果，请登录服务器查看');
+    return [];
+  }
+  const id = sent ? sent.server_id : await nextUpgrade(d, cfg);
+  return id ? [id] : [];
+}
+
+// a 比 b 新
+function newer(a, b) {
+  const [x, y] = [a, b].map((v) => v.split('.').map(Number));
+  for (let i = 0; i < 3; i++) if ((x[i] || 0) !== (y[i] || 0)) return (x[i] || 0) > (y[i] || 0);
+  return false;
+}
+
+// 官方仓库的最新版本，保存在 KV；查不到时沿用上次的
+async function checkLatest(env, force) {
+  if (!env.DB) return;
+  const old = await env.EZX.get('latest', 'json');
+  if (!force && old && Date.now() - old.at < LATEST_MS) return;
+  try {
+    const res = await fetch(RELEASES_URL, { redirect: 'manual', headers: { 'User-Agent': 'easyxray-merge' }, signal: AbortSignal.timeout(FETCH_TIMEOUT_MS) });
+    const m = (res.headers.get('Location') || '').match(/\/tag\/v(\d+\.\d+\.\d+)$/);
+    if (m) await env.EZX.put('latest', JSON.stringify({ version: m[1], at: Date.now() }));
+  } catch (e) {
+    console.error('检查 easyxray 新版本失败：' + e.message);
+  }
 }
 
 // 服务器报上来的是累计值，和上次的差就是新增的用量，所以重复上报、漏报一次都不会算错。
@@ -320,7 +443,7 @@ async function agentStates(d) {
   for (const a of await rows(d.prepare('SELECT * FROM agents'))) {
     const conflicts = JSON.parse(a.conflicts);
     const want = (wanted[a.server_id] || []).filter((n) => !conflicts.includes(n)).sort();
-    out[a.server_id] = { pending: JSON.stringify(want) !== a.reported, reported: JSON.parse(a.reported), conflicts, lastSeen: a.last_seen, version: a.version, joined: a.last_seen > 0 };
+    out[a.server_id] = { pending: JSON.stringify(want) !== a.reported, reported: JSON.parse(a.reported), conflicts, lastSeen: a.last_seen, version: a.version, joined: a.last_seen > 0, canUpgrade: Boolean(a.can_upgrade), upgrade: a.upgrade_state, upgradeError: a.upgrade_error };
   }
   return out;
 }
@@ -330,9 +453,10 @@ async function maintainUsers(env) {
   if (!env.DB) return;
   const d = await db(env);
   const states = await agentStates(d);
-  const behind = Object.keys(states).filter((id) => states[id].pending);
-  if (behind.length) await wake(env, behind);
   const cfg = await loadConfig(env);
+  const upgrading = await maintainUpgrades(d, cfg);
+  const behind = Object.keys(states).filter((id) => states[id].pending || upgrading.includes(id));
+  if (behind.length) await wake(env, behind);
   await finishConversions(env, d, cfg);
   await remindExpiry(env, d, cfg);
   await d.prepare('DELETE FROM usage_daily WHERE day < ?').bind(dayOf(Date.now() - KEEP_DAYS * DAY_MS)).run();
@@ -502,6 +626,19 @@ async function mutateUsers(env, ctx, cfg, action, b) {
       sub.convert = id;
       await saveConfig(env, cfg);
       return later(servers);
+    }
+    case 'agent-upgrade': {
+      // 给了 id 时只升级这一台，否则是全部
+      const latest = await env.EZX.get('latest', 'json');
+      const states = await agentStates(d);
+      const ids = cfg.servers.map((s) => s.id).filter((id) => {
+        const a = states[id];
+        return (!b.id || b.id === id) && a && a.joined && a.canUpgrade && latest && newer(latest.version, a.version) && !['queued', 'sent'].includes(a.upgrade);
+      });
+      if (ids.length === 0) return { error: '没有需要升级的服务器' };
+      await d.batch([d.prepare("UPDATE agents SET upgrade_state = '' WHERE upgrade_state = 'stopped'"), ...ids.map((id) => d.prepare("UPDATE agents SET upgrade_state = 'queued', upgrade_error = '' WHERE server_id = ?").bind(id))]);
+      const next = await nextUpgrade(d, cfg);
+      return later(next ? [next] : []);
     }
     case 'users-sync':
       return later(joined);
@@ -789,7 +926,9 @@ async function state(env, url) {
   const usage = d ? await usageSummary(d) : {};
   const users = d ? (await listUsers(d)).map((u) => ({ ...u, usage: usage[u.id] || { today: 0, month: 0, total: 0, usedAt: 0, servers: {} } })) : null;
   const agents = d ? await agentStates(d) : {};
-  return { base: url.origin, protocols: PROTOCOLS, servers: cfg.servers, subs: cfg.subs, status, monitor: monitorState, notify, users, agents };
+  const latest = d ? await env.EZX.get('latest', 'json') : null;
+  for (const a of Object.values(agents)) a.outdated = Boolean(latest && a.joined && newer(latest.version, a.version));
+  return { base: url.origin, protocols: PROTOCOLS, servers: cfg.servers, subs: cfg.subs, status, monitor: monitorState, notify, users, agents, latest: latest ? latest.version : '' };
 }
 
 function cleanName(v) {
@@ -845,6 +984,7 @@ async function mutate(env, cfg, action, b) {
     case 'server-refresh': {
       const list = b.id ? cfg.servers.filter((s) => s.id === b.id) : cfg.servers;
       const results = await Promise.all(list.map((s) => getNodes(env, s, true)));
+      if (!b.id) await checkLatest(env, true);
       return { ok: true, results: results.map((r, i) => ({ id: list[i].id, ok: r.ok, nodes: r.nodes.length, error: r.error })) };
     }
     case 'sub-add':
@@ -909,7 +1049,7 @@ async function mutate(env, cfg, action, b) {
     }
     case 'notify-test': {
       if (!cfg.notify.chatId) return { error: '请先填写并保存 Chat ID' };
-      const error = await sendTelegram(env, cfg.notify.chatId, '✅ easyxray 合并订阅：测试通知');
+      const error = await sendTelegram(env, cfg.notify.chatId, '✅ easyxray：测试通知');
       return error ? { error } : { ok: true };
     }
     default:
@@ -952,7 +1092,7 @@ const ADMIN_HTML = `<!DOCTYPE html>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="robots" content="noindex">
-<title>easyxray 合并订阅</title>
+<title>easyxray 管理</title>
 <style>
   :root {
     color-scheme: light dark;
@@ -1087,7 +1227,7 @@ const ADMIN_HTML = `<!DOCTYPE html>
 <body>
 <header>
   <div class="wrap">
-    <div class="top"><h1>easyxray 合并订阅</h1><span class="sum" id="sum"></span></div>
+    <div class="top"><h1>easyxray 管理</h1><span class="sum" id="sum"></span></div>
     <nav role="tablist" id="tabs"></nav>
   </div>
 </header>
@@ -1127,7 +1267,12 @@ function copy(t) { navigator.clipboard.writeText(t).then(() => toast('已复制'
 // ---------- 请求 ----------
 
 async function call(action, body) {
-  const res = await fetch('/admin/api/' + action, { method: 'POST', headers: { 'Content-Type': 'application/json', 'X-Requested-With': 'easyxray' }, body: JSON.stringify(body || {}) });
+  let res;
+  try {
+    res = await fetch('/admin/api/' + action, { method: 'POST', headers: { 'Content-Type': 'application/json', 'X-Requested-With': 'easyxray' }, body: JSON.stringify(body || {}) });
+  } catch (e) {
+    throw new Error('连接失败，登录可能已过期，请刷新页面');
+  }
   const data = await res.json().catch(() => ({ error: '服务器返回的不是 JSON' }));
   if (!res.ok || data.error) throw new Error(data.error || '请求失败：HTTP ' + res.status);
   return data;
@@ -1157,10 +1302,12 @@ function watch(min) {
   const step = async () => {
     if (polls-- <= 0) return;
     await load().catch(() => {});
-    if (--least > 0 || S.subs.some((x) => x.convert) || Object.values(S.agents).some((a) => a.joined && a.pending)) watch.t = setTimeout(step, 2500);
+    if (upgrading()) polls = 10; // 升级比较慢，一直刷新到有结果
+    if (--least > 0 || upgrading() || S.subs.some((x) => x.convert) || Object.values(S.agents).some((a) => a.joined && a.pending)) watch.t = setTimeout(step, upgrading() ? 5000 : 2500);
   };
   watch.t = setTimeout(step, 2500);
 }
+const upgrading = () => Object.values(S.agents).some((a) => a.upgrade === 'queued' || a.upgrade === 'sent');
 
 // ---------- 弹窗 ----------
 
@@ -1256,6 +1403,9 @@ function serverState(s) {
   if (!st) return ['', '还没有拉取'];
   const a = S.agents[s.id];
   if (a && a.joined && a.conflicts.length) return ['bad', '同名冲突'];
+  if (a && a.upgrade === 'failed') return ['bad', '升级失败'];
+  if (a && a.upgrade === 'sent') return ['warn', '正在升级'];
+  if (a && a.upgrade === 'queued') return ['warn', '等待升级'];
   if (a && a.joined && a.pending) return ['warn', '等待同步'];
   return ['ok', '正常'];
 }
@@ -1377,12 +1527,33 @@ function userDialog(u) {
 
 // ---------- 服务器 ----------
 
+// 可以从这里升级的服务器
+const canUpgrade = (s) => { const a = S.agents[s.id]; return Boolean(a && a.joined && a.outdated && a.canUpgrade && a.upgrade !== 'queued' && a.upgrade !== 'sent'); };
+
+function versionInfo(a) {
+  if (!a.version) return '未知';
+  const note = a.upgrade === 'sent' ? tag('warn', '正在升级到 ' + S.latest)
+    : a.upgrade === 'queued' ? tag('warn', '等待升级')
+    : a.upgrade === 'failed' ? el('div', { class: 'err' }, '升级失败：' + a.upgradeError)
+    : a.upgrade === 'stopped' ? el('div', { class: 'hint' }, '前一台升级失败，没有升级这台')
+    : a.outdated ? tag('warn', '有新版本 ' + S.latest + (a.canUpgrade ? '' : '，这台服务器不允许从这里升级')) : null;
+  return [a.version + ' ', note];
+}
+function upgradeDialog(s) {
+  const n = S.servers.filter(canUpgrade).length;
+  dialog(s ? '升级「' + s.name + '」？' : '升级 ' + n + ' 台服务器？', [
+    el('p', {}, '升级到 easyxray ' + S.latest + '。服务器从 GitHub 下载并校验，失败时自动换回原来的版本。升级时连接可能会断开一下。'),
+    s ? null : el('p', {}, '一台一台升级，有一台失败就停下。'),
+  ], '升级', () => then(call('agent-upgrade', s ? { id: s.id } : {}), '已开始升级', true));
+}
+
 function viewServers() {
   const add = btn('添加服务器', () => serverDialog(null), 'main');
   if (S.servers.length === 0) return [empty('还没有服务器', '添加 easyxray 服务器的 JSON 订阅地址。', add)];
   const allJoined = !S.users || S.servers.every((s) => S.agents[s.id] && S.agents[s.id].joined);
   return [
-    head('节点按这个顺序排列，mihomo 的「故障切换」优先使用前面的服务器。', btn('全部刷新', () => { toast('正在刷新…'); act('server-refresh', {}, '已刷新'); }), add),
+    head('节点按这个顺序排列，mihomo 的「故障切换」优先使用前面的服务器。', btn('全部刷新', () => { toast('正在刷新…'); act('server-refresh', {}, '已刷新'); }),
+      S.servers.some(canUpgrade) ? btn('全部升级', () => upgradeDialog(null)) : null, add),
     el('div', { class: 'list' }, S.servers.map((s, i) => {
       const st = S.status[s.id];
       const mon = S.monitor[s.id];
@@ -1391,7 +1562,7 @@ function viewServers() {
       const host = new URL(s.url).host;
       const sync = !joined ? '未接入' : [tag(a.pending ? 'warn' : 'ok', a.pending ? '等待同步' : '已同步'), a.reported.length + ' 个用户，' + ago(a.lastSeen) + '联系过',
         a.conflicts.length ? el('div', { class: 'err' }, '服务器上已有同名用户，没有添加：' + a.conflicts.join('、')) : null];
-      return item(s.id, s.name, '', host + (st ? ' · ' + st.nodes + ' 个节点' : '') + (S.users ? (joined ? ' · ' + a.reported.length + ' 个用户' : ' · 未接入用户管理') : ''), tag(...serverState(s)),
+      return item(s.id, s.name, '', host + (st ? ' · ' + st.nodes + ' 个节点' : '') + (S.users ? (joined ? ' · ' + a.reported.length + ' 个用户' + (a.version ? ' · ' + a.version + (a.outdated ? '（可升级）' : '') : '') : ' · 未接入用户管理') : ''), tag(...serverState(s)),
         // 有服务器没接入时，其他行也留出按钮的位置，保持对齐
         !allJoined ? (joined ? ' ' : btn('接入', () => joinDialog(s))) : null,
         () => [
@@ -1399,9 +1570,11 @@ function viewServers() {
             mon ? ['问题', el('span', { class: 'err' }, mon.reason + '（' + ago(mon.since) + '开始）')] : null,
             ['节点', !st ? '还没有拉取' : [st.ok ? null : el('div', { class: 'err' }, '拉取失败：' + st.error), st.nodes + ' 个，' + ago(st.fetchedAt) + '更新', st.protocols.length ? '（' + st.protocols.map(protoTitle).join('、') + '）' : '']],
             S.users ? ['用户同步', sync] : null,
+            joined ? ['easyxray', versionInfo(a)] : null,
             ['订阅来源', el('code', {}, 'https://' + host + '/s/' + s.url.split('/s/')[1].slice(0, 6) + '…/json')],
           ]),
           el('div', { class: 'btns' },
+            canUpgrade(s) ? btn('升级', () => upgradeDialog(s), 'main') : null,
             btn('修改', () => serverDialog(s)),
             btn('刷新', () => act('server-refresh', { id: s.id }, '已刷新')),
             i > 0 ? btn('上移', () => act('server-up', { id: s.id }, '已上移')) : null,
@@ -1526,7 +1699,7 @@ function viewNotify() {
 }
 
 addEventListener('hashchange', () => { tab = location.hash.slice(1); render(); });
-load().catch(() => { $('view').replaceChildren(empty('没有读到数据', '请刷新页面重试。')); });
+load().then(() => { if (upgrading()) watch(); }).catch(() => { $('view').replaceChildren(empty('没有读到数据', '请刷新页面重试。')); });
 </script>
 </body>
 </html>`;

@@ -31,8 +31,8 @@ easyxray ${EZ_VERSION}：简单、安全的 Xray 管理工具
                                   Hysteria2 服务端带宽（Mbps）：手动填写 / 现场测速 / 清除
   target probe [域名...] | set 域名 | show       无域名模式的伪装域名：探测可用性和延迟 / 更换 / 查看
   user list | add [邮箱] | del 邮箱  不填邮箱时生成 随机前缀@xray.fake
-  worker join 地址 密钥 | leave | status | sync
-                                  接入合并订阅的 Worker，在它的管理页面统一增删用户 / 退出 / 查看状态 / 立即同步
+  worker join 地址 密钥 | leave | status | sync | upgrade on|off
+                                  接入 Worker，在网页上管理用户 / 退出 / 查看状态 / 立即同步 / 是否允许从网页升级
   sub [邮箱]                      显示订阅地址和分享链接
   route list | add 出口 规则 | del 出口 [规则] | quic block|allow | bt block|allow
                                   出口：direct、block、warp-ipv4；规则用逗号分隔，例如 anthropic,example.com,geoip:cn
@@ -237,7 +237,7 @@ cmd_install() {
     cmd_protocol_list
     warn "请在云服务商的安全组里放行：$(cloud_ports | sort -u | tr '\n' ' ')"
     cmd_sub "${email}"
-    no_domain || worker_joined || info "有多台服务器时，可以用合并订阅的 Worker 统一管理用户和用量：菜单「2 用户管理 → 3 接入 Worker」"
+    no_domain || worker_joined || info "可以用 Cloudflare Worker 搭一个网页来管理用户和用量，一台或多台服务器都可以：菜单「2 用户管理 → 3 接入 Worker」"
 }
 
 # 安装时设置 Hysteria2 带宽：$1=「上行,下行」或 test。测速失败不影响安装
@@ -410,7 +410,15 @@ cmd_worker() {
     status) worker_status ;;
     sync) worker_sync && ok "已和 Worker 同步" ;;
     save-usage) worker_joined && worker_usage_collect ;; # 停止 Xray 时由 systemd 调用
-    *) die "用法：easyxray worker join 地址 密钥 | leave | status | sync" ;;
+    upgrade)
+        case "${2:-}" in
+        on) worker_upgrade_set true ;;
+        off) worker_upgrade_set false ;;
+        *) die "用法：easyxray worker upgrade on | off（是否允许从管理页面升级）" ;;
+        esac
+        ;;
+    upgrade-run) worker_joined && worker_upgrade_run ;; # 收到管理页面的升级请求后由 systemd 调用
+    *) die "用法：easyxray worker join 地址 密钥 | leave | status | sync | upgrade on|off" ;;
     esac
 }
 
@@ -1022,9 +1030,10 @@ menu_users() {
     ui_menu 1 "添加用户" 2 "删除用户"
     if worker_joined; then
         ui_menu 3 "立即同步" 4 "退出 Worker"
+        ui_menu 5 "$(worker_upgrade_allowed && printf '关闭' || printf '允许')从管理页面升级" "" ""
         ui_row "${C_DIM}在这里添加的用户只在这台服务器上，多台服务器共用的用户在 Worker 的管理页面添加${C_RESET}"
     elif ! no_domain; then
-        ui_menu 3 "接入 Worker，统一管理多台服务器的用户" "" ""
+        ui_menu 3 "接入 Worker，在网页上管理用户和用量" "" ""
     fi
     ui_menu 0 "返回" "" ""
     ui_bottom
@@ -1048,6 +1057,10 @@ menu_users() {
         worker_joined || return 0
         confirm "退出后不再同步，Worker 添加的用户保留在这台服务器上，确认退出" || return 0
         (cmd_worker leave)
+        ;;
+    5)
+        worker_joined || return 0
+        (cmd_worker upgrade "$(worker_upgrade_allowed && printf off || printf on)")
         ;;
     *) return 0 ;;
     esac
