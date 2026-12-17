@@ -297,6 +297,59 @@ check "Hysteria2 混淆密码和 XHTTP-TLS 路径已更换" rk '(.protocols.hyst
 check "端口和用户不变" rk '([.protocols[] | .port] == $b[0].ports) and (.users == $b[0].users)'
 check "重新生成后配置有效" xray_ok
 
+echo "与 Worker 同步用户"
+if command -v node >/dev/null 2>&1 && node -e 'require("node:sqlite")' 2>/dev/null; then
+    cp "${S}" "${R}/worker.before"
+    ADMIN_PASSWORD=pw node "${HERE}/extras/worker/dev.mjs" 0 >"${R}/worker.log" 2>/dev/null &
+    worker_pid=$!
+    for _ in $(seq 50); do [[ -s "${R}/worker.log" ]] && break; sleep 0.2; done
+    W=$(sed -n 's#/admin$##p' "${R}/worker.log")
+    adm() { curl -s -u "admin:pw" -H 'X-Requested-With: easyxray' -H 'Content-Type: application/json' -d "$2" "${W}/admin/api/$1"; }
+    wstate() { curl -s -u "admin:pw" "${W}/admin/api/state" | jq -e "$@"; }
+    managed() { jq -c '[.users[] | select(.managed) | .email] | sort' "${S}"; }
+    adm server-add '{"name":"测试","url":"https://test.example.com/s/00000000000000000000000000000000/json"}' >/dev/null
+    sid=$(wstate -r '.servers[0].id')
+    wkey=$(adm agent-key "{\"id\":\"${sid}\"}" | jq -r .key)
+    check "没有接入时配置里没有本机接口和唤醒地址" bash -c "! grep -q '\"api\"' ${C} && ! grep -q easyxray_wake ${R}/etc/nginx/conf.d/easyxray.conf"
+    check "密钥不对时拒绝接入，不改状态" bash -c "! bash ${HERE}/easyxray worker join ${W} $(printf '%064d' 0) && jq -e '.worker == null' ${S}"
+    x worker join "${W}" "${wkey}" >/dev/null 2>&1
+    check "接入后 Worker 显示已同步" wstate ".agents[\"${sid}\"] | .joined and (.pending | not)"
+    check "接入后配置有效，接口只监听本机" bash -c "jq -e '.api.listen == \"127.0.0.1:31309\"' ${C} && grep -q easyxray_wake ${R}/etc/nginx/conf.d/easyxray.conf"
+    check "接入后 Xray 配置校验通过" xray_ok
+    before=$(jq -c '.users' "${S}")
+    adm user-add "{\"name\":\"wang\",\"servers\":[\"${sid}\"]}" >/dev/null
+    adm user-add "{\"name\":\"li\",\"servers\":[\"${sid}\"]}" >/dev/null
+    cp "${C}" "${R}/old.json"
+    x worker sync >/dev/null 2>&1
+    check "同步后建好 Worker 上的用户，原有用户不变" bash -c "[[ '$(managed)' == '[\"li@xray.fake\",\"wang@xray.fake\"]' ]] && jq -e --argjson b '${before}' '[.users[] | select(.managed | not)] == \$b' ${S}"
+    check "用户加进每个入站，配置有效" bash -c "jq -e 'all(.inbounds[]; [.settings | (.clients // .users)[].email] | index(\"wang@xray.fake\"))' ${C}"
+    tok=$(wstate -r '.users[] | select(.name == "wang") | .token')
+    check "用户的合并订阅里有 5 个节点，凭据和服务器一致" bash -c "curl -s ${W}/s/${tok} | base64 -d >${R}/wang && [[ \$(wc -l <${R}/wang) -eq 5 ]] && grep -q $(jq -r '.users[] | select(.email == "wang@xray.fake") | .uuid' "${S}") ${R}/wang"
+    added() { (source "${HERE}/lib/apply.sh" && added_users_json "$1" "$2"); }
+    check "只新增用户时可以在线添加" bash -c "$(declare -f added); HERE=${HERE}; added ${R}/old.json ${C} | jq -e '(.inbounds | length) == 5 and all(.inbounds[]; .settings | (.clients // .users) | length == 2)'"
+    check "删除用户或其他修改时不走在线添加" bash -c "$(declare -f added); HERE=${HERE}; ! added ${C} ${R}/old.json && jq '.log.loglevel = \"debug\"' ${C} >${R}/other.json && ! added ${R}/old.json ${R}/other.json"
+    check "由 Worker 管理的用户不能在本机删除" bash -c "! bash ${HERE}/easyxray user del wang@xray.fake"
+    uid=$(wstate -r '.users[] | select(.name == "li") | .id')
+    adm user-del "{\"id\":\"${uid}\"}" >/dev/null
+    x worker sync >/dev/null 2>&1
+    check "Worker 上删除后本机也删除" test "$(managed)" == '["wang@xray.fake"]'
+    x user add local@xray.fake >/dev/null 2>&1
+    adm user-add "{\"name\":\"local\",\"servers\":[\"${sid}\"]}" >/dev/null
+    x worker sync >/dev/null 2>&1
+    check "与本机用户重名时保留本机用户，并报告冲突" bash -c "jq -e '.users[] | select(.email == \"local@xray.fake\") | .managed | not' ${S}"
+    check "Worker 显示重名" wstate ".agents[\"${sid}\"].conflicts == [\"local\"]"
+    adm agent-key "{\"id\":\"${sid}\"}" >/dev/null
+    check "密钥失效后同步失败，用户保留" bash -c "! bash ${HERE}/easyxray worker sync && [[ '$(managed)' == '[\"wang@xray.fake\"]' ]] && bash ${HERE}/easyxray worker status | grep -q 失败"
+    x worker leave >/dev/null 2>&1
+    check "退出后用户变成本机用户，配置恢复原样" bash -c "jq -e '.worker == null and all(.users[]; .managed | not) and any(.users[]; .email == \"wang@xray.fake\")' ${S} && ! grep -q easyxray_wake ${R}/etc/nginx/conf.d/easyxray.conf && ! grep -q '\"api\"' ${C}"
+    kill "${worker_pid}"
+    wait "${worker_pid}" 2>/dev/null
+    cat "${R}/worker.before" >"${S}"
+    x apply >/dev/null 2>&1
+else
+    echo "  跳过：没有 Node 22.13 或更新版本"
+fi
+
 echo "geo 数据"
 G="${R}/geo-src" B="${R}/xbin"
 mkdir -p "${G}/geoip" "${G}/geosite" "${B}"

@@ -64,6 +64,7 @@ nginx_sub_locations() {
         alias ${EZ_SUB}/\$json_token.json;
     }
 EOF
+    worker_nginx_location
 }
 
 render_nginx_conf() {
@@ -90,6 +91,7 @@ EOF
     [[ -s "${cert}" && -s "${key}" ]] || return 0
 
     # Reality 回落站点，同时提供订阅；Reality-Vision 关闭时由 Nginx 直接在 443 提供
+    worker_nginx_http
     nginx_sub_locations | nginx_tls_server "127.0.0.1:${EZ_REALITY_TARGET_PORT}"
     protocol_enabled reality-vision || nginx_sub_locations | nginx_tls_server 443
     cat <<EOF

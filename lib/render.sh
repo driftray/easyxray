@@ -62,7 +62,8 @@ xray_config_json() {
     done < <(enabled_protocols)
     jq -n --argjson log "$(log_json)" --argjson inbounds "${inbounds}" \
         --argjson outbounds "$(outbounds_json)" --argjson routing "$(routing_json)" \
-        '{log: $log, inbounds: $inbounds, outbounds: $outbounds, routing: $routing}'
+        --argjson api "$(worker_api_json)" \
+        '{log: $log, inbounds: $inbounds, outbounds: $outbounds, routing: $routing} + $api'
 }
 
 # mihomo 策略组测试节点用的地址
@@ -130,14 +131,30 @@ user_json() {
     jq -n --arg v "${EZ_VERSION}" --argjson nodes "${nodes}" '{format: "easyxray-nodes", version: 1, generator: ("easyxray " + $v), nodes: $nodes}'
 }
 
-# 生成订阅文件：每个用户一个，文件名是该用户的随机令牌，内容为 base64 编码的链接列表
+# 生成订阅文件：每个用户一个，文件名是该用户的随机令牌，内容为 base64 编码的链接列表。
+# 各用户的订阅只有 UUID 和用户名不同：先用占位的 UUID 和用户名生成一份，再逐个替换，用户多时也很快
 render_subscriptions() {
-    local outdir=$1 uuid email token
+    local outdir=$1 uuid email token name encoded links yaml json
+    local id=EZXUUIDPLACEHOLDER user=EZXNAMEPLACEHOLDER
     mkdir -p "${outdir}"
+    json=$(user_json "${id}" "${user}@x.fake")
+    links=$(jq -r '.nodes[].link' <<<"${json}")
+    yaml=$(user_mihomo "${id}" "${user}@x.fake")
     while IFS=$'\t' read -r uuid email token; do
         [[ -z "${token}" ]] && continue
-        user_links "${uuid}" "${email}" | base64 | tr -d '\n' >"${outdir}/${token}"
-        user_mihomo "${uuid}" "${email}" >"${outdir}/${token}.yaml"
-        user_json "${uuid}" "${email}" >"${outdir}/${token}.json"
+        name=${email%@*}
+        # 链接里的名字经过 URL 编码，用户名允许的字符里只有 % 和 + 需要编码
+        encoded=${name//%/%25}
+        encoded=${encoded//+/%2B}
+        subscription_fill "${links}" | base64 | tr -d '\n' >"${outdir}/${token}"
+        subscription_fill "${yaml}" >"${outdir}/${token}.yaml"
+        subscription_fill "${json}" >"${outdir}/${token}.json"
     done < <(jq -r '.users[] | [.uuid, .email, .subToken] | @tsv' "${EZ_STATE}")
+}
+
+# 把占位的 UUID 和用户名换成真实的，用的是 render_subscriptions 里的变量
+subscription_fill() {
+    local text=${1//"${id}"/"${uuid}"}
+    text=${text//"#${user}"/"#${encoded}"}
+    printf '%s\n' "${text//"${user}"/"${name}"}"
 }

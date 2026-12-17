@@ -4,7 +4,7 @@
 set -o pipefail
 
 EZ_HOME=${EZ_HOME:-$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)}
-for f in common port protocol render users routing warp nginx system apply doctor update geo backup ui target; do
+for f in common port protocol render users routing warp worker nginx system apply doctor update geo backup ui target; do
     # shellcheck source=/dev/null
     source "${EZ_HOME}/lib/${f}.sh"
 done
@@ -31,6 +31,8 @@ easyxray ${EZ_VERSION}：简单、安全的 Xray 服务器管理工具
                                   Hysteria2 服务端带宽（Mbps）：手动填写 / 现场测速 / 清除
   target probe [域名...] | set 域名 | show       无域名模式的伪装域名：探测可用性和延迟 / 更换 / 查看
   user list | add [邮箱] | del 邮箱  不填邮箱时生成 随机前缀@xray.fake
+  worker join 地址 密钥 | leave | status | sync
+                                  接入合并订阅的 Worker，在它的管理页面统一增删用户 / 退出 / 查看状态 / 立即同步
   sub [邮箱]                      显示订阅地址和分享链接
   route list | add 出口 规则 | del 出口 [规则] | quic block|allow | bt block|allow
                                   出口：direct、block、warp-ipv4；规则用逗号分隔，例如 anthropic,example.com,geoip:cn
@@ -392,9 +394,21 @@ cmd_user() {
         ;;
     del)
         [[ -n "${email}" ]] || die "用法：easyxray user del 邮箱"
+        user_managed "${email}" && die "${email} 由 Worker 管理，请在 Worker 的管理页面删除"
         apply_change user_del_state "${email}" && ok "已删除用户：${email}"
         ;;
     *) die "用法：easyxray user list | add [邮箱] | del 邮箱" ;;
+    esac
+}
+
+cmd_worker() {
+    need_installed
+    case "${1:-status}" in
+    join) worker_join "${2:-}" "${3:-}" ;;
+    leave) worker_leave ;;
+    status) worker_status ;;
+    sync) worker_sync && ok "已和 Worker 同步" ;;
+    *) die "用法：easyxray worker join 地址 密钥 | leave | status | sync" ;;
     esac
 }
 
@@ -677,6 +691,7 @@ remove_system_files() {
     nginx -t >/dev/null 2>&1 && systemctl reload nginx
     remove_firewall_rules
     geo_auto_off
+    worker_units off
 }
 
 # 两种卸载：
@@ -984,10 +999,12 @@ menu_users() {
     ui_title "用户管理"
     ui_rule
     for i in "${!emails[@]}"; do
-        ui_row "${C_DIM}$(pad "$((i + 1))" 3)${C_RESET}${emails[$i]}"
+        ui_row "${C_DIM}$(pad "$((i + 1))" 3)${C_RESET}${emails[$i]}$(user_managed "${emails[$i]}" && printf '  %s由 Worker 管理%s' "${C_DIM}" "${C_RESET}")"
     done
     ui_rule
+    worker_joined && ui_row "${C_DIM}Worker $(state_get .worker.url)，最近同步：$(worker_last_sync)${C_RESET}"
     ui_menu 1 "添加用户" 2 "删除用户"
+    if worker_joined; then ui_menu 3 "立即同步" 4 "退出 Worker"; fi
     ui_menu 0 "返回" "" ""
     ui_bottom
     case "$(ui_ask "请选择：")" in
@@ -996,6 +1013,12 @@ menu_users() {
         idx=$(pick_one "删除第几个用户（回车返回）：" "${#emails[@]}") || return 0
         confirm "确认删除 ${emails[$idx]}" || return 0
         (cmd_user del "${emails[$idx]}")
+        ;;
+    3) worker_joined || return 0; (cmd_worker sync) ;;
+    4)
+        worker_joined || return 0
+        confirm "退出后不再同步，Worker 添加的用户保留在这台服务器上，确认退出" || return 0
+        (cmd_worker leave)
         ;;
     *) return 0 ;;
     esac
@@ -1375,6 +1398,7 @@ main() {
     protocol) cmd_protocol "$@" ;;
     user) cmd_user "$@" ;;
     sub) cmd_sub "$@" ;;
+    worker) cmd_worker "$@" ;;
     route) cmd_route "$@" ;;
     warp) cmd_warp "$@" ;;
     xray) cmd_xray "$@" ;;

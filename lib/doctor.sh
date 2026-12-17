@@ -123,6 +123,17 @@ ez_doctor() {
     if bt_blocked; then doc_ok "BT 屏蔽：开启"; else doc_warn "BT 屏蔽：关闭（VPS 被用来下载 BT 容易收到版权投诉）"; fi
     if geo_auto_enabled || no_system; then doc_ok "geo 数据 $(geo_date)，每周自动更新"; else doc_warn "geo 数据 $(geo_date)，没有开启自动更新（ezx geo auto on）"; fi
 
+    if worker_joined; then
+        info "Worker"
+        result=$(worker_last_sync)
+        if [[ "${result}" == *失败* ]]; then doc_warn "用户同步：${result}"; else doc_ok "用户同步：${result}"; fi
+        if systemctl is-active --quiet easyxray-worker.path && systemctl is-active --quiet easyxray-worker.timer; then
+            doc_ok "唤醒和每小时自查已开启"
+        else
+            doc_bad "唤醒或每小时自查没有运行（运行 easyxray apply 修复）"
+        fi
+    fi
+
     info "配置一致性"
     current="${EZ_XRAY_CONF}/config.json"
     fresh=$(xray_config_json 2>/dev/null)

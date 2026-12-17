@@ -44,6 +44,37 @@ snapshot_restore_files() {
     fi
 }
 
+# 新旧配置只差新增用户时，输出只含新增用户的配置（给 xray api adu 用）；有其他差别时返回失败
+added_users_json() {
+    jq -nce --slurpfile old "$1" --slurpfile new "$2" '
+        def strip: del(.inbounds[].settings.clients, .inbounds[].settings.users);
+        def users: .settings | (.clients // .users // []);
+        $old[0] as $o | $new[0] as $n |
+        if $o.api and ($o | strip) == ($n | strip)
+            and all(range($n.inbounds | length); . as $i | ($o.inbounds[$i] | users) - ($n.inbounds[$i] | users) == [])
+        then {inbounds: [range($n.inbounds | length) as $i | (($n.inbounds[$i] | users) - ($o.inbounds[$i] | users)) as $add
+                | select($add != []) | $n.inbounds[$i]
+                | if .settings.clients then .settings.clients = $add else .settings.users = $add end]}
+            | select(.inbounds != [])
+        else empty end'
+}
+
+# 只新增用户时通过本机接口在线添加，不重启 Xray，已有连接不断。$1 是旧配置。做不到时返回失败，由调用方重启
+xray_hot_add() {
+    no_system && return 1
+    local file want out rc=1
+    systemctl is-active --quiet easyxray || return 1
+    file=$(mktemp --suffix=.json)
+    if added_users_json "$1" "${EZ_XRAY_CONF}/config.json" >"${file}"; then
+        want=$(jq '[.inbounds[].settings | (.clients // .users) | length] | add' "${file}")
+        out=$("${EZ_XRAY_BIN}" api adu --server="127.0.0.1:${EZ_API_PORT}" "${file}" 2>&1)
+        # 个别用户添加失败时命令也可能返回成功，按数量判断
+        [[ "${out}" == *"Added ${want} user(s) in total."* ]] && rc=0
+    fi
+    rm -f "${file}"
+    return "${rc}"
+}
+
 # 重启 Xray 并重载 Nginx。某个端口从 Nginx 换回 Xray 监听时（例如回滚），Xray 第一次启动会因为
 # 端口还被 Nginx 占着而失败，所以在 Nginx 重载后再检查一次。Nginx 重载失败时返回失败
 services_reload() {
@@ -118,6 +149,7 @@ ez_apply() {
         cp "${tmp}/nginx.conf" "${EZ_NGINX_CONF}"
     fi
     rm -rf "${tmp}"
+    worker_prepare
     fix_permissions
 
     if ! nginx_test; then
@@ -127,8 +159,10 @@ ez_apply() {
     fi
 
     local reloaded=0
-    services_reload || reloaded=1
-    sync_firewall
+    if ! cmp -s "${snapshot}/nginx.conf" "${EZ_NGINX_CONF}" || ! xray_hot_add "${snapshot}/xray/config.json"; then
+        services_reload || reloaded=1
+        sync_firewall
+    fi
     if ((reloaded != 0)) || ! health_check; then
         err "新配置启动失败，正在恢复上一份配置..."
         snapshot_restore_files "${snapshot}"
@@ -138,6 +172,7 @@ ez_apply() {
         return 1
     fi
     snapshot_prune
+    worker_notify_change
     return 0
 }
 
@@ -171,11 +206,14 @@ ez_rollback() {
     current=$(snapshot_save "$(dirname "${EZ_SNAPSHOTS}")/rollback-current-$$")
     info "恢复到快照：$(basename "${last}")"
     snapshot_restore_files "${last}"
+    worker_prepare
     fix_permissions
     services_reload || rc=1
     sync_firewall
     if ((rc == 0)) && health_check; then
         rm -rf "${last}" "${current}"
+        worker_units
+        worker_notify_change
         ok "已恢复"
         return 0
     fi

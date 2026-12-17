@@ -3,6 +3,7 @@
 // 给了文件时，用它当第一台服务器的数据（检验与 easyxray 实际输出的兼容性）
 import { readFileSync } from 'node:fs';
 import worker from './worker.js';
+import { MemD1, MemKV } from './dev.mjs';
 
 let pass = 0;
 let fail = 0;
@@ -13,25 +14,6 @@ function check(name, cond) {
   } else {
     fail++;
     console.log('  FAIL  ' + name);
-  }
-}
-
-class MemKV {
-  constructor() {
-    this.m = new Map();
-    this.puts = 0;
-  }
-  async get(k, type) {
-    const v = this.m.get(k);
-    if (v === undefined) return null;
-    return type === 'json' ? JSON.parse(v) : v;
-  }
-  async put(k, v) {
-    this.puts++;
-    this.m.set(k, v);
-  }
-  async delete(k) {
-    this.m.delete(k);
   }
 }
 
@@ -62,6 +44,7 @@ const servers = {
   ['https://b.example.com/s/' + 'b'.repeat(32) + '/json']: sampleNodes('share', 'b.example.com'),
 };
 const down = new Set();
+const woken = []; // 收到唤醒请求的地址
 let fetches = 0;
 const sent = []; // 发出的 Telegram 消息
 let telegramDown = false;
@@ -73,6 +56,10 @@ globalThis.fetch = async (url, opts) => {
     if (u.endsWith('/getUpdates')) return Response.json({ ok: true, result: [{ message: { chat: { id: 42, first_name: '小', last_name: '明' } } }] });
     sent.push(JSON.parse(opts.body));
     return Response.json({ ok: true, result: {} });
+  }
+  if (u.endsWith('/wake')) {
+    woken.push(u);
+    return new Response('ok');
   }
   if (down.has(u)) throw new Error('connect failed');
   if (!servers[u]) return new Response('nope', { status: 404 });
@@ -87,7 +74,8 @@ const TEST_CONNECT = ({ hostname, port }) => {
   return { opened, closed: Promise.resolve(), close: async () => {} };
 };
 const env = { EZX: new MemKV(), ADMIN_PASSWORD: 'test-password', TEST_CONNECT };
-const ctx = { waitUntil() {} };
+const background = []; // waitUntil 里的后台任务
+const ctx = { waitUntil: (p) => background.push(p) };
 const ORIGIN = 'https://sub.example.com';
 const auth = 'Basic ' + btoa('admin:test-password');
 const req = (path, opts = {}) => worker.fetch(new Request(ORIGIN + path, opts), env, ctx);
@@ -248,6 +236,94 @@ check('Telegram 恢复后补发端口通知', sent.length === 3 && sent[2].text.
 await post('server-del', { id: usId });
 await cron();
 check('删除服务器后清除它的状态', !(await getState()).monitor[usId] && sent.length === 3);
+
+console.log('用户与服务器同步');
+check('没有绑定 D1 时其他功能正常，用户管理提示需要绑定', (await getState()).users === null && (await (await post('user-add', { name: 'a' })).json()).error.includes('D1'));
+check('没有绑定 D1 时同步接口返回 401', (await req('/agent/ping', { headers: { Authorization: 'Bearer ' + 'a'.repeat(64) } })).status === 401);
+env.DB = new MemD1();
+await post('server-add', { name: '美国', url: ub });
+st = await getState();
+const [jid, uid] = st.servers.map((s) => s.id);
+check('绑定 D1 后用户列表为空', st.users.length === 0);
+const jkey = (await (await post('agent-key', { id: jid })).json()).key;
+const ukey = (await (await post('agent-key', { id: uid })).json()).key;
+check('接入密钥是 64 位十六进制，数据库里只存摘要', /^[0-9a-f]{64}$/.test(jkey) && !JSON.stringify(env.DB.sql.prepare('SELECT * FROM agents').all()).includes(jkey));
+const agentCall = (path, key, body) => req(path, { method: body ? 'POST' : 'GET', headers: { Authorization: 'Bearer ' + key }, body: body && JSON.stringify(body) });
+check('密钥正确时 ping 成功，错误时返回 401', (await agentCall('/agent/ping', jkey)).status === 200 && (await agentCall('/agent/ping', 'f'.repeat(64))).status === 401);
+check('管理密码不能用于同步接口', (await req('/agent/ping', { headers: { Authorization: auth } })).status === 401);
+const wakeA = 'https://a.example.com/s/' + 'c'.repeat(32) + '/wake';
+const wakeB = 'https://b.example.com/s/' + 'd'.repeat(32) + '/wake';
+// 模拟一台服务器：照名单增删后再上报，返回最后收到的名单
+const machine = { [jkey]: [], [ukey]: [] };
+const hosts = { [jkey]: ['a.example.com', wakeA], [ukey]: ['b.example.com', wakeB] };
+const report = async (key, extra = {}) =>
+  (await agentCall('/agent/sync', key, { version: '0.9.4', wake: hosts[key][1], users: machine[key].map((e) => ({ email: e, nodes: sampleNodes(e.split('@')[0], hosts[key][0]).nodes })), conflicts: [], ...extra })).json();
+const syncAgent = async (key) => {
+  machine[key] = (await report(key)).users;
+  return (await report(key)).users;
+};
+const settle = async () => {
+  await Promise.all(background.splice(0));
+  return woken.splice(0);
+};
+await syncAgent(jkey);
+await syncAgent(ukey);
+st = await getState();
+check('接入后显示已同步', st.agents[jid].joined && !st.agents[jid].pending && st.agents[jid].version === '0.9.4');
+check('用户名只能是英文', (await post('user-add', { name: '小王', servers: [jid] })).status === 400);
+check('至少选一台接入的服务器', (await post('user-add', { name: 'wang', servers: [] })).status === 400 && (await post('user-add', { name: 'wang', servers: ['nope'] })).status === 400);
+check('添加用户', (await post('user-add', { name: 'Wang', note: '小王', protocols: null, servers: [jid, uid] })).status === 200);
+check('添加后唤醒两台服务器，请求里没有用户信息', (await settle()).sort().join() === [wakeA, wakeB].join());
+st = await getState();
+let wangU = st.users[0];
+check('用户名转成小写，令牌 32 位', wangU.name === 'wang' && wangU.note === '小王' && /^[0-9a-f]{32}$/.test(wangU.token));
+check('同步前显示等待同步，订阅暂无节点', st.agents[jid].pending && (await req('/s/' + wangU.token)).status === 503);
+check('同名用户被拒绝', (await post('user-add', { name: 'wang', servers: [jid] })).status === 400);
+check('服务器取回的名单带 @xray.fake', (await syncAgent(jkey)).join() === 'wang@xray.fake');
+await syncAgent(ukey);
+st = await getState();
+check('两台都同步后状态正常', !st.agents[jid].pending && !st.agents[uid].pending);
+const userLinks = async () => decode(await (await req('/s/' + wangU.token)).text()).trim().split('\n').map((l) => decodeURIComponent(l.slice(l.indexOf('#') + 1)));
+let list = await userLinks();
+check('用户订阅合并两台的节点，名字不含用户名', list.length === 6 && list.includes('日本_Hysteria2') && list.includes('美国_XHTTP-TLS'));
+const my = await req('/s/' + wangU.token + '/mihomo');
+check('用户的 mihomo 订阅，文件名用备注', my.headers.get('Content-Disposition').includes(encodeURIComponent('小王')) && (await my.text()).includes('日本_自动选择'));
+check('用户可以预览节点', (await (await req('/admin/api/preview?id=' + wangU.id, { headers: { Authorization: auth } })).json()).nodes.length === 6);
+const w = env.DB.writes;
+await report(jkey);
+check('没有变化时只更新联系时间', env.DB.writes === w + 1);
+await cron();
+check('都已同步时定时任务不唤醒', (await settle()).length === 0);
+await post('user-update', { id: wangU.id, note: '小王', protocols: ['reality-vision'], servers: [uid] });
+check('取消一台服务器时只唤醒这一台', (await settle()).join() === wakeA);
+check('协议和服务器限制立即生效', (await userLinks()).join() === '美国_Reality-Vision');
+await cron();
+check('没有同步的服务器由定时任务再次唤醒', (await settle()).join() === wakeA);
+check('同步后服务器上不再有这个用户', (await syncAgent(jkey)).length === 0 && !(await getState()).agents[jid].pending);
+await post('user-enable', { id: wangU.id, enabled: false });
+check('停用后订阅返回 403，并唤醒服务器', (await req('/s/' + wangU.token)).status === 403 && (await settle()).join() === wakeB);
+check('停用后名单里没有这个用户', (await syncAgent(ukey)).length === 0);
+await post('user-enable', { id: wangU.id, enabled: true });
+await settle();
+await syncAgent(ukey);
+check('启用后恢复，订阅地址不变', (await userLinks()).length === 1);
+await post('user-token', { id: wangU.id });
+check('重置地址后旧地址失效', (await req('/s/' + wangU.token)).status === 404);
+await post('user-add', { name: 'local', servers: [jid] });
+await settle();
+await report(jkey, { conflicts: ['local@xray.fake'] });
+st = await getState();
+check('与本机用户重名时显示冲突，不一直重试', st.agents[jid].conflicts.join() === 'local' && !st.agents[jid].pending);
+await report(jkey, { wake: 'https://evil.example.net/s/' + 'c'.repeat(32) + '/wake' });
+await post('users-sync', {});
+check('唤醒地址不在服务器自己的域名上时不使用', (await settle()).join() === wakeB);
+check('上报格式不对时拒绝', (await agentCall('/agent/sync', jkey, { users: 'x' })).status === 400);
+const newKey = (await (await post('agent-key', { id: jid })).json()).key;
+check('重新生成密钥后旧密钥失效', (await agentCall('/agent/ping', jkey)).status === 401 && (await agentCall('/agent/ping', newKey)).status === 200);
+await post('user-del', { id: wangU.id });
+check('删除用户后唤醒服务器', (await settle()).join() === wakeB && (await syncAgent(ukey)).length === 0);
+await post('server-del', { id: uid });
+check('删除服务器后它的密钥失效', (await agentCall('/agent/ping', ukey)).status === 401);
 
 console.log('\n通过 ' + pass + '，失败 ' + fail);
 process.exit(fail === 0 ? 0 : 1);

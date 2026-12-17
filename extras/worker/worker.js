@@ -5,7 +5,8 @@
 // 管理网页在 /admin，用 HTTP Basic 认证（密码是 Worker 的加密变量 ADMIN_PASSWORD），建议再用 Cloudflare Access 保护。
 //
 // 需要的绑定：KV 命名空间，变量名 EZX（保存配置和各服务器最近一次拉到的节点）；加密变量 ADMIN_PASSWORD。
-// 可选：Cron 触发器（每 5 分钟）检查服务器、刷新节点；加密变量 TELEGRAM_BOT_TOKEN 用来发掉线通知。
+// 可选：Cron 触发器（每 5 分钟）检查服务器、刷新节点；加密变量 TELEGRAM_BOT_TOKEN 用来发掉线通知；
+// D1 数据库，变量名 DB：统一管理用户。在页面上添加用户、勾选服务器，接入的服务器自动建好同名用户，并把节点报上来（/agent/）。
 // 部署方法见同目录的 README.md。
 
 const PROTOCOLS = [
@@ -22,6 +23,8 @@ const FETCH_TIMEOUT_MS = 10 * 1000;
 const CONNECT_TIMEOUT_MS = 8 * 1000;
 const CRON_REFRESH_MS = 29 * 60 * 1000; // 定时任务每次都检查服务器，但节点缓存约 30 分钟才写一次，节省 KV 写入次数
 const ALERT_AFTER = 2; // 连续几次检查失败才通知
+const USER_DOMAIN = '@xray.fake'; // 服务器上的用户是「用户名@xray.fake」
+const MAX_REPORT = 4 * 1024 * 1024;
 const TEST_URL = 'https://www.gstatic.com/generate_204';
 
 export default {
@@ -33,7 +36,7 @@ export default {
     }
   },
   async scheduled(event, env, ctx) {
-    await monitor(env);
+    await Promise.all([monitor(env), wakeBehind(env)]);
   },
 };
 
@@ -44,11 +47,12 @@ async function route(req, env, ctx) {
   if (m && (req.method === 'GET' || req.method === 'HEAD')) {
     return subscription(env, m[1], Boolean(m[2]));
   }
+  if (path === '/agent/ping' || path === '/agent/sync') return agent(req, env, path);
   if (path === '/admin' || path.startsWith('/admin/')) {
     const denied = await checkAuth(req, env);
     if (denied) return denied;
     if (path === '/admin' || path === '/admin/') return html(ADMIN_HTML);
-    if (path.startsWith('/admin/api/')) return api(req, env, url, path.slice('/admin/api/'.length));
+    if (path.startsWith('/admin/api/')) return api(req, env, ctx, url, path.slice('/admin/api/'.length));
   }
   return text('Not Found', 404);
 }
@@ -120,13 +124,16 @@ async function pull(server) {
     if (!res.ok) throw new Error('HTTP ' + res.status);
     const data = await res.json();
     if (!data || data.format !== 'easyxray-nodes' || !Array.isArray(data.nodes)) throw new Error('返回的不是 easyxray 的 JSON 订阅');
-    const nodes = data.nodes
-      .filter((n) => n && typeof n.link === 'string' && typeof n.mihomo === 'string' && typeof n.label === 'string')
-      .map((n) => ({ protocol: String(n.protocol || ''), label: n.label, link: n.link.trim(), mihomo: n.mihomo }));
-    return { nodes, generator: String(data.generator || ''), error: '' };
+    return { nodes: cleanNodes(data.nodes), generator: String(data.generator || ''), error: '' };
   } catch (e) {
     return { nodes: [], generator: '', error: e && e.name === 'TimeoutError' ? '连接超时' : (e && e.message) || '连接失败' };
   }
+}
+
+function cleanNodes(list) {
+  return list
+    .filter((n) => n && typeof n.link === 'string' && typeof n.mihomo === 'string' && typeof n.label === 'string')
+    .map((n) => ({ protocol: String(n.protocol || ''), label: n.label, link: n.link.trim(), mihomo: n.mihomo }));
 }
 
 // 把拉取结果写进缓存；失败时保留上次的节点
@@ -138,6 +145,214 @@ async function saveNodes(env, server, old, got) {
     : { url: server.url, ok: true, nodes: got.nodes, fetchedAt: now, checkedAt: now, error: '', generator: got.generator };
   await env.EZX.put('cache:' + server.id, JSON.stringify(result));
   return result;
+}
+
+// ---------- 用户与服务器同步（D1） ----------
+//
+// users 用户，user_servers 用户在哪些服务器上，agents 接入的服务器，user_nodes 服务器报上来的节点。
+// 服务器实际有的用户（agents.reported）和应有的不同，就是还没同步，定时任务会再唤醒它。
+
+const SCHEMA = [
+  'CREATE TABLE IF NOT EXISTS users (id TEXT PRIMARY KEY, name TEXT NOT NULL UNIQUE, note TEXT NOT NULL, token TEXT NOT NULL UNIQUE, enabled INTEGER NOT NULL, protocols TEXT, created_at INTEGER NOT NULL)',
+  'CREATE TABLE IF NOT EXISTS user_servers (user_id TEXT NOT NULL, server_id TEXT NOT NULL, PRIMARY KEY (user_id, server_id))',
+  "CREATE TABLE IF NOT EXISTS agents (server_id TEXT PRIMARY KEY, key_hash TEXT NOT NULL UNIQUE, wake_url TEXT NOT NULL DEFAULT '', reported TEXT NOT NULL DEFAULT '[]', conflicts TEXT NOT NULL DEFAULT '[]', version TEXT NOT NULL DEFAULT '', last_seen INTEGER NOT NULL DEFAULT 0)",
+  'CREATE TABLE IF NOT EXISTS user_nodes (server_id TEXT NOT NULL, name TEXT NOT NULL, nodes TEXT NOT NULL, updated_at INTEGER NOT NULL, PRIMARY KEY (server_id, name))',
+];
+const ready = new WeakMap();
+
+// 建表只在每个实例第一次用到时执行；失败时下次重试
+async function db(env) {
+  if (!ready.has(env.DB)) ready.set(env.DB, env.DB.batch(SCHEMA.map((s) => env.DB.prepare(s))));
+  try {
+    await ready.get(env.DB);
+  } catch (e) {
+    ready.delete(env.DB);
+    throw e;
+  }
+  return env.DB;
+}
+
+const rows = async (stmt) => (await stmt.all()).results;
+
+async function sha256Hex(s) {
+  const d = new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(s)));
+  return [...d].map((x) => x.toString(16).padStart(2, '0')).join('');
+}
+
+// 一台服务器上应有的用户名
+async function wantedUsers(d, serverId) {
+  const r = await rows(d.prepare('SELECT u.name FROM users u JOIN user_servers s ON s.user_id = u.id WHERE s.server_id = ? AND u.enabled = 1 ORDER BY u.name').bind(serverId));
+  return r.map((x) => x.name);
+}
+
+// 服务器用自己的密钥来同步：报上实际有的用户和节点，取回应有的名单
+async function agent(req, env, path) {
+  const m = (req.headers.get('Authorization') || '').match(/^Bearer ([0-9a-f]{64})$/);
+  if (!env.DB || !env.EZX || !m) return json({ error: '未授权' }, 401);
+  const d = await db(env);
+  const a = await d.prepare('SELECT * FROM agents WHERE key_hash = ?').bind(await sha256Hex(m[1])).first();
+  if (!a) return json({ error: '未授权' }, 401);
+  if (path === '/agent/ping') return json({ ok: true });
+  if (req.method !== 'POST') return json({ error: '请求方法不正确' }, 405);
+  const raw = await req.text();
+  if (raw.length > MAX_REPORT) return json({ error: '上报内容太大' }, 413);
+  let body;
+  try {
+    body = JSON.parse(raw);
+  } catch (e) {
+    return json({ error: '请求内容不是 JSON' }, 400);
+  }
+  if (!body || !Array.isArray(body.users)) return json({ error: '上报内容格式不正确' }, 400);
+
+  const userName = (email) => (typeof email === 'string' && email.endsWith(USER_DOMAIN) ? email.slice(0, -USER_DOMAIN.length) : '');
+  const reported = new Map();
+  for (const u of body.users) if (u && userName(u.email) && Array.isArray(u.nodes)) reported.set(userName(u.email), JSON.stringify(cleanNodes(u.nodes)));
+  const conflicts = (Array.isArray(body.conflicts) ? body.conflicts : []).map(userName).filter(Boolean);
+
+  // 唤醒地址必须在这台服务器自己的域名上，避免拿到密钥的人让 Worker 去访问别的地址
+  const server = (await loadConfig(env)).servers.find((s) => s.id === a.server_id);
+  const wake = String(body.wake || '');
+  const wakeOk = server && /^https:\/\/[^/\s]+\/s\/[0-9a-f]{32}\/wake$/.test(wake) && new URL(wake).host === new URL(server.url).host;
+
+  // 只写有变化的内容，节省 D1 写入次数
+  const old = new Map((await rows(d.prepare('SELECT name, nodes FROM user_nodes WHERE server_id = ?').bind(a.server_id))).map((x) => [x.name, x.nodes]));
+  const now = Date.now();
+  const batch = [
+    d
+      .prepare('UPDATE agents SET wake_url = ?, reported = ?, conflicts = ?, version = ?, last_seen = ? WHERE server_id = ?')
+      .bind(wakeOk ? wake : '', JSON.stringify([...reported.keys()].sort()), JSON.stringify(conflicts.sort()), String(body.version || '').slice(0, 20), now, a.server_id),
+  ];
+  for (const [name, nodes] of reported) {
+    if (old.get(name) !== nodes) batch.push(d.prepare('INSERT OR REPLACE INTO user_nodes (server_id, name, nodes, updated_at) VALUES (?, ?, ?, ?)').bind(a.server_id, name, nodes, now));
+  }
+  for (const name of old.keys()) if (!reported.has(name)) batch.push(d.prepare('DELETE FROM user_nodes WHERE server_id = ? AND name = ?').bind(a.server_id, name));
+  await d.batch(batch);
+  return json({ ok: true, users: (await wantedUsers(d, a.server_id)).map((n) => n + USER_DOMAIN) });
+}
+
+// 通知服务器来同步。请求里不带任何内容；失败也不要紧，定时任务会再试，服务器每小时也会自己来
+async function wake(env, serverIds) {
+  const d = await db(env);
+  const agents = (await rows(d.prepare("SELECT server_id, wake_url FROM agents WHERE wake_url != ''"))).filter((a) => serverIds.includes(a.server_id));
+  await Promise.all(
+    agents.map((a) =>
+      fetch(a.wake_url, { headers: { 'User-Agent': 'easyxray-merge' }, signal: AbortSignal.timeout(FETCH_TIMEOUT_MS), cache: 'no-store', redirect: 'manual' }).catch(() => {}),
+    ),
+  );
+}
+
+// 各台接入的服务器是否已经同步：{ 服务器 id: { pending, conflicts, lastSeen, version, joined } }
+async function agentStates(d) {
+  const wanted = {};
+  for (const r of await rows(d.prepare('SELECT s.server_id, u.name FROM users u JOIN user_servers s ON s.user_id = u.id WHERE u.enabled = 1'))) {
+    (wanted[r.server_id] = wanted[r.server_id] || []).push(r.name);
+  }
+  const out = {};
+  for (const a of await rows(d.prepare('SELECT * FROM agents'))) {
+    const conflicts = JSON.parse(a.conflicts);
+    const want = (wanted[a.server_id] || []).filter((n) => !conflicts.includes(n)).sort();
+    out[a.server_id] = { pending: JSON.stringify(want) !== a.reported, reported: JSON.parse(a.reported), conflicts, lastSeen: a.last_seen, version: a.version, joined: a.last_seen > 0 };
+  }
+  return out;
+}
+
+async function wakeBehind(env) {
+  if (!env.DB) return;
+  const states = await agentStates(await db(env));
+  const behind = Object.keys(states).filter((id) => states[id].pending);
+  if (behind.length) await wake(env, behind);
+}
+
+async function listUsers(d) {
+  const servers = {};
+  for (const r of await rows(d.prepare('SELECT user_id, server_id FROM user_servers'))) (servers[r.user_id] = servers[r.user_id] || []).push(r.server_id);
+  return (await rows(d.prepare('SELECT * FROM users ORDER BY created_at, name'))).map((u) => ({
+    id: u.id,
+    name: u.name,
+    note: u.note,
+    token: u.token,
+    enabled: Boolean(u.enabled),
+    protocols: u.protocols ? JSON.parse(u.protocols) : null,
+    servers: servers[u.id] || [],
+  }));
+}
+
+// 一个用户在各台服务器上的节点，按管理页面里服务器的顺序
+async function userNodes(env, cfg, user) {
+  const d = await db(env);
+  const saved = new Map((await rows(d.prepare('SELECT server_id, nodes FROM user_nodes WHERE name = ?').bind(user.name))).map((x) => [x.server_id, JSON.parse(x.nodes)]));
+  const servers = cfg.servers.filter((s) => user.servers.includes(s.id) && saved.has(s.id));
+  return mergeNodes(servers, servers.map((s) => saved.get(s.id)), user.protocols);
+}
+
+async function mutateUsers(env, ctx, cfg, action, b) {
+  if (!env.DB) return { error: '还没有绑定 D1 数据库（变量名 DB）' };
+  const d = await db(env);
+  const later = (ids) => {
+    if (ids.length) ctx.waitUntil(wake(env, ids));
+    return { ok: true };
+  };
+  const joined = (await rows(d.prepare('SELECT server_id FROM agents'))).map((a) => a.server_id);
+  const user = b.id ? (await listUsers(d)).find((u) => u.id === b.id) : null;
+  switch (action) {
+    case 'agent-key': {
+      if (!cfg.servers.some((s) => s.id === b.id)) return { error: '没有这台服务器' };
+      const key = randomHex(64);
+      await d.prepare('INSERT INTO agents (server_id, key_hash) VALUES (?, ?) ON CONFLICT (server_id) DO UPDATE SET key_hash = excluded.key_hash').bind(b.id, await sha256Hex(key)).run();
+      return { ok: true, key };
+    }
+    case 'user-add':
+    case 'user-update': {
+      const protocols = cleanList(b.protocols, PROTOCOL_IDS);
+      const servers = cleanList(b.servers, joined) || [];
+      if (protocols && protocols.length === 0) return { error: '至少选择一个协议' };
+      if (servers.length === 0) return { error: '至少选择一台已接入的服务器' };
+      const note = cleanName(b.note);
+      const batch = [];
+      let id = b.id;
+      if (action === 'user-add') {
+        const name = String(b.name || '').trim().toLowerCase();
+        if (!/^[a-z0-9][a-z0-9._-]{0,31}$/.test(name)) return { error: '用户名只能用英文字母、数字和 . _ -，最多 32 个字符' };
+        if (await d.prepare('SELECT 1 FROM users WHERE name = ?').bind(name).first()) return { error: '已经有同名的用户' };
+        id = randomHex(16);
+        batch.push(d.prepare('INSERT INTO users (id, name, note, token, enabled, protocols, created_at) VALUES (?, ?, ?, ?, 1, ?, ?)').bind(id, name, note, randomHex(32), protocols && JSON.stringify(protocols), Date.now()));
+      } else {
+        if (!user) return { error: '没有这个用户' };
+        batch.push(d.prepare('UPDATE users SET note = ?, protocols = ? WHERE id = ?').bind(note, protocols && JSON.stringify(protocols), id));
+        batch.push(d.prepare('DELETE FROM user_servers WHERE user_id = ?').bind(id));
+      }
+      for (const s of servers) batch.push(d.prepare('INSERT INTO user_servers (user_id, server_id) VALUES (?, ?)').bind(id, s));
+      await d.batch(batch);
+      const before = user ? user.servers : [];
+      return later([...servers.filter((s) => !before.includes(s)), ...before.filter((s) => !servers.includes(s))]);
+    }
+    case 'user-enable': {
+      if (!user) return { error: '没有这个用户' };
+      await d.prepare('UPDATE users SET enabled = ? WHERE id = ?').bind(b.enabled ? 1 : 0, user.id).run();
+      return later(user.servers);
+    }
+    case 'user-token': {
+      if (!user) return { error: '没有这个用户' };
+      await d.prepare('UPDATE users SET token = ? WHERE id = ?').bind(randomHex(32), user.id).run();
+      return { ok: true };
+    }
+    case 'user-del': {
+      if (!user) return { error: '没有这个用户' };
+      await d.batch([d.prepare('DELETE FROM users WHERE id = ?').bind(user.id), d.prepare('DELETE FROM user_servers WHERE user_id = ?').bind(user.id)]);
+      return later(user.servers);
+    }
+    case 'users-sync':
+      return later(joined);
+    default:
+      return { error: '未知操作' };
+  }
+}
+
+// 删除服务器时清掉它的密钥和用户记录
+async function dropAgent(env, serverId) {
+  if (!env.DB) return;
+  const d = await db(env);
+  await d.batch(['agents', 'user_servers', 'user_nodes'].map((t) => d.prepare('DELETE FROM ' + t + ' WHERE server_id = ?').bind(serverId)));
 }
 
 // ---------- 掉线检查与 Telegram 通知 ----------
@@ -264,11 +479,16 @@ async function sendTelegram(env, chatId, message) {
 async function collectNodes(env, cfg, sub) {
   const servers = cfg.servers.filter((s) => !sub.servers || sub.servers.includes(s.id));
   const results = await Promise.all(servers.map((s) => getNodes(env, s)));
+  return mergeNodes(servers, results.map((r) => r.nodes), sub.protocols);
+}
+
+// 合并几台服务器的节点，只留允许的协议（null 为全部），节点名改成「服务器名_协议」
+function mergeNodes(servers, lists, protocols) {
   const used = new Set();
   const nodes = [];
   servers.forEach((s, i) => {
-    for (const n of results[i].nodes) {
-      if (sub.protocols && !sub.protocols.includes(n.protocol)) continue;
+    for (const n of lists[i]) {
+      if (protocols && !protocols.includes(n.protocol)) continue;
       let name = s.name + '_' + n.label;
       for (let k = 2; used.has(name); k++) name = s.name + '_' + n.label + '_' + k;
       used.add(name);
@@ -292,8 +512,10 @@ async function subscription(env, token, mihomo) {
   if (!env.EZX) return text('Not Found', 404);
   const cfg = await loadConfig(env);
   const sub = cfg.subs.find((s) => s.token === token);
-  if (!sub) return text('Not Found', 404);
-  const nodes = await collectNodes(env, cfg, sub);
+  const user = !sub && env.DB ? (await listUsers(await db(env))).find((u) => u.token === token) : null;
+  if (!sub && !user) return text('Not Found', 404);
+  if (user && !user.enabled) return text('已停用', 403);
+  const nodes = sub ? await collectNodes(env, cfg, sub) : await userNodes(env, cfg, user);
   // 一个节点都没有时返回错误，客户端会保留原来的节点
   if (nodes.length === 0) return text('暂时没有可用的节点', 503);
   const headers = { 'Cache-Control': 'no-store', 'profile-update-interval': '12' };
@@ -306,7 +528,7 @@ async function subscription(env, token, mihomo) {
     headers: {
       ...headers,
       'Content-Type': 'text/plain; charset=utf-8',
-      'Content-Disposition': "attachment; filename*=UTF-8''" + encodeURIComponent(sub.name) + '.yaml',
+      'Content-Disposition': "attachment; filename*=UTF-8''" + encodeURIComponent(sub ? sub.name : user.note || user.name) + '.yaml',
     },
   });
 }
@@ -346,7 +568,7 @@ function base64Utf8(s) {
 
 // ---------- 管理接口 ----------
 
-async function api(req, env, url, action) {
+async function api(req, env, ctx, url, action) {
   if (req.method === 'POST') {
     // 只接受管理页面自己发出的请求：跨站表单无法带这个请求头
     if (req.headers.get('X-Requested-With') !== 'easyxray') return json({ error: '请求来源不正确' }, 403);
@@ -357,16 +579,19 @@ async function api(req, env, url, action) {
       return json({ error: '请求内容不是 JSON' }, 400);
     }
     const cfg = await loadConfig(env);
-    const result = await mutate(env, cfg, action, body || {});
+    const b = body || {};
+    const result = /^(user|users|agent)-/.test(action) ? await mutateUsers(env, ctx, cfg, action, b) : await mutate(env, cfg, action, b);
     if (result.error) return json(result, 400);
     return json(result);
   }
   if (req.method === 'GET' && action === 'state') return json(await state(env, url));
   if (req.method === 'GET' && action === 'preview') {
     const cfg = await loadConfig(env);
-    const sub = cfg.subs.find((s) => s.id === url.searchParams.get('id'));
-    if (!sub) return json({ error: '没有这个订阅' }, 404);
-    const nodes = await collectNodes(env, cfg, sub);
+    const id = url.searchParams.get('id');
+    const sub = cfg.subs.find((s) => s.id === id);
+    const user = !sub && env.DB ? (await listUsers(await db(env))).find((u) => u.id === id) : null;
+    if (!sub && !user) return json({ error: '没有这个订阅' }, 404);
+    const nodes = sub ? await collectNodes(env, cfg, sub) : await userNodes(env, cfg, user);
     return json({ nodes: nodes.map((n) => ({ server: n.server, protocol: n.protocol, name: n.name })) });
   }
   return json({ error: '未知操作' }, 404);
@@ -384,7 +609,10 @@ async function state(env, url) {
   }
   const monitorState = (await env.EZX.get('monitor', 'json')) || {};
   const notify = { ...cfg.notify, tokenSet: Boolean(env.TELEGRAM_BOT_TOKEN) };
-  return { base: url.origin, protocols: PROTOCOLS, servers: cfg.servers, subs: cfg.subs, status, monitor: monitorState, notify };
+  const d = env.DB ? await db(env) : null;
+  const users = d ? await listUsers(d) : null;
+  const agents = d ? await agentStates(d) : {};
+  return { base: url.origin, protocols: PROTOCOLS, servers: cfg.servers, subs: cfg.subs, status, monitor: monitorState, notify, users, agents };
 }
 
 function cleanName(v) {
@@ -434,6 +662,7 @@ async function mutate(env, cfg, action, b) {
       for (const sub of cfg.subs) if (sub.servers) sub.servers = sub.servers.filter((id) => id !== b.id);
       await saveConfig(env, cfg);
       await env.EZX.delete('cache:' + b.id);
+      await dropAgent(env, b.id);
       return { ok: true };
     }
     case 'server-refresh': {
@@ -546,60 +775,147 @@ const ADMIN_HTML = `<!DOCTYPE html>
 <meta name="robots" content="noindex">
 <title>easyxray 合并订阅</title>
 <style>
-  :root { --fg: #1f2328; --dim: #656d76; --line: #d0d7de; --bg: #fff; --card: #f6f8fa; --ok: #1a7f37; --bad: #cf222e; --acc: #0969da; }
-  @media (prefers-color-scheme: dark) { :root { --fg: #e6edf3; --dim: #8d96a0; --line: #30363d; --bg: #0d1117; --card: #161b22; --ok: #3fb950; --bad: #f85149; --acc: #4493f8; } }
+  :root {
+    color-scheme: light dark;
+    --bg: #f4f6f5; --panel: #fff; --sunk: #f4f6f5; --line: #dfe4e2; --line-strong: #c3ccc8;
+    --fg: #17211e; --dim: #5d6b66; --acc: #0b6b53; --acc-fg: #fff; --acc-soft: #e2f0eb;
+    --ok: #16794f; --warn: #8f5a00; --bad: #b3261e; --warn-soft: #fbf0da; --bad-soft: #fbe6e4;
+    --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #101513; --panel: #181f1c; --sunk: #111714; --line: #2a3430; --line-strong: #43514b;
+      --fg: #e4ebe8; --dim: #94a39d; --acc: #4cc49d; --acc-fg: #07231a; --acc-soft: #16332a;
+      --ok: #55c796; --warn: #e3b04b; --bad: #f28b82; --warn-soft: #33290f; --bad-soft: #3a1c1a;
+    }
+  }
   * { box-sizing: border-box; }
-  body { margin: 0; font: 14px/1.6 -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif; color: var(--fg); background: var(--bg); }
-  main { max-width: 960px; margin: 0 auto; padding: 24px 16px 64px; }
-  h1 { font-size: 20px; margin: 0 0 4px; }
-  h2 { font-size: 16px; margin: 32px 0 8px; }
-  .dim { color: var(--dim); }
-  .card { background: var(--card); border: 1px solid var(--line); border-radius: 8px; padding: 12px 14px; margin: 8px 0; }
-  .row { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
-  .grow { flex: 1 1 240px; min-width: 0; }
-  .name { font-weight: 600; }
-  .ok { color: var(--ok); } .bad { color: var(--bad); }
-  input[type=text], input[type=url] { width: 100%; padding: 6px 8px; border: 1px solid var(--line); border-radius: 6px; background: var(--bg); color: var(--fg); font: inherit; }
-  button { padding: 5px 12px; border: 1px solid var(--line); border-radius: 6px; background: var(--bg); color: var(--fg); font: inherit; cursor: pointer; }
-  button:hover { border-color: var(--acc); }
-  button.primary { background: var(--acc); border-color: var(--acc); color: #fff; }
-  button.danger:hover { border-color: var(--bad); color: var(--bad); }
-  label.chk { display: inline-flex; align-items: center; gap: 4px; margin-right: 12px; white-space: nowrap; }
-  code { font: 12px ui-monospace, SFMono-Regular, Menlo, monospace; word-break: break-all; }
-  .links { margin-top: 8px; display: grid; gap: 4px; }
-  .msg { position: fixed; left: 50%; bottom: 24px; transform: translateX(-50%); background: var(--fg); color: var(--bg); padding: 8px 16px; border-radius: 6px; opacity: 0; transition: opacity .2s; pointer-events: none; }
-  .msg.show { opacity: .92; }
-  ul.preview { margin: 6px 0 0; padding-left: 20px; }
+  body { margin: 0; font: 15px/1.55 -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif; color: var(--fg); background: var(--bg); }
+  button, input { font: inherit; color: inherit; }
+  :focus-visible { outline: 2px solid var(--acc); outline-offset: 2px; }
+  .wrap { max-width: 920px; margin: 0 auto; padding: 0 20px; }
+
+  header { background: var(--panel); border-bottom: 1px solid var(--line); position: sticky; top: 0; z-index: 2; }
+  .top { display: flex; align-items: baseline; gap: 12px; padding-top: 16px; }
+  .top h1 { font-size: 17px; margin: 0; font-weight: 650; }
+  .top .sum { color: var(--dim); font-size: 13px; }
+  .top .sum.err { color: var(--bad); }
+  nav { display: flex; gap: 24px; margin-top: 10px; overflow-x: auto; }
+  nav button { background: none; border: 0; border-bottom: 2px solid transparent; padding: 8px 0 10px; color: var(--dim); cursor: pointer; white-space: nowrap; }
+  nav button:hover { color: var(--fg); }
+  nav button[aria-selected=true] { color: var(--fg); font-weight: 600; border-color: var(--acc); }
+  nav button:focus-visible { outline-offset: -2px; }
+  nav .n { color: var(--dim); font-weight: 400; margin-left: 5px; font-variant-numeric: tabular-nums; }
+  nav .alert::after { content: ""; display: inline-block; width: 7px; height: 7px; border-radius: 50%; background: var(--bad); margin-left: 5px; vertical-align: 2px; }
+
+  main.wrap { padding-top: 24px; padding-bottom: 80px; }
+  .head { display: flex; flex-wrap: wrap; gap: 8px 16px; align-items: center; margin-bottom: 14px; }
+  .head p { margin: 0; color: var(--dim); flex: 1 1 320px; font-size: 14px; }
+  .btns { display: flex; flex-wrap: wrap; gap: 8px; }
+
+  .btn { padding: 6px 13px; border: 1px solid var(--line-strong); border-radius: 7px; background: var(--panel); cursor: pointer; white-space: nowrap; font-size: 14px; }
+  .btn:hover { border-color: var(--acc); color: var(--acc); }
+  .btn:disabled { opacity: .5; cursor: default; }
+  .btn.main { background: var(--acc); border-color: var(--acc); color: var(--acc-fg); font-weight: 600; }
+  .btn.main:hover { filter: brightness(1.08); color: var(--acc-fg); }
+  .btn.danger { color: var(--bad); }
+  .btn.danger:hover { border-color: var(--bad); color: var(--bad); }
+  .btn.main.danger { background: var(--bad); border-color: var(--bad); color: var(--panel); }
+
+  .list { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; overflow: hidden; }
+  .item + .item { border-top: 1px solid var(--line); }
+  .line { display: flex; align-items: center; gap: 12px; padding-right: 14px; }
+  .line:hover { background: var(--sunk); }
+  .open { flex: 1; min-width: 0; display: grid; grid-template-columns: minmax(130px, 1fr) minmax(0, 2fr) 108px; gap: 2px 16px; align-items: center; padding: 13px 4px 13px 16px; background: none; border: 0; text-align: left; cursor: pointer; }
+  .open:focus-visible { outline-offset: -3px; border-radius: 10px; }
+  .who { min-width: 0; overflow-wrap: anywhere; }
+  .who b { font-weight: 600; }
+  .who span { color: var(--dim); margin-left: 6px; }
+  .what { color: var(--dim); font-size: 14px; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .quick { min-width: 56px; text-align: right; }
+  .arrow { width: 8px; height: 8px; border-right: 1.5px solid var(--dim); border-bottom: 1.5px solid var(--dim); transform: rotate(45deg) translate(-2px, -2px); transition: transform .15s; margin: 0 4px; flex: none; }
+  [aria-expanded=true] .arrow { transform: rotate(225deg) translate(-2px, -2px); }
+  .state { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+  .state .arrow { margin-left: auto; }
+
+  .tag { display: inline-flex; align-items: center; gap: 6px; font-size: 13px; white-space: nowrap; color: var(--dim); }
+  .tag::before { content: ""; width: 8px; height: 8px; border-radius: 50%; background: var(--line-strong); }
+  .tag.ok { color: var(--ok); } .tag.ok::before { background: var(--ok); }
+  .tag.warn { color: var(--warn); } .tag.warn::before { background: var(--warn); }
+  .tag.bad { color: var(--bad); } .tag.bad::before { background: var(--bad); }
+
+  .more { padding: 4px 16px 16px; border-top: 1px dashed var(--line); background: var(--sunk); }
+  dl { display: grid; grid-template-columns: 84px minmax(0, 1fr); gap: 8px 14px; margin: 12px 0 14px; font-size: 14px; }
+  dt { color: var(--dim); }
+  dd { margin: 0; min-width: 0; overflow-wrap: anywhere; }
+  dd .tag { margin-right: 16px; color: var(--fg); }
+  dd .tag.warn { color: var(--warn); } dd .tag.bad { color: var(--bad); }
+  .copy { display: flex; gap: 10px; align-items: center; }
+  .copy code { flex: 1; min-width: 0; }
+  code { font: 13px/1.5 var(--mono); overflow-wrap: anywhere; }
+  .link { background: none; border: 0; padding: 0; color: var(--acc); cursor: pointer; font-size: 14px; white-space: nowrap; }
+  .link:hover { text-decoration: underline; }
+  .err { color: var(--bad); }
+
+  .empty { padding: 36px 20px; text-align: center; color: var(--dim); }
+  .empty b { display: block; color: var(--fg); font-weight: 600; margin-bottom: 4px; }
+  .empty .btn { margin-top: 14px; }
+  .note { background: var(--warn-soft); border-radius: 8px; padding: 10px 14px; margin-bottom: 14px; font-size: 14px; }
+
+  dialog { width: min(520px, calc(100vw - 32px)); border: 1px solid var(--line); border-radius: 12px; padding: 0; background: var(--panel); color: var(--fg); }
+  dialog::backdrop { background: rgb(0 0 0 / .45); }
+  dialog form { padding: 20px 22px; margin: 0; }
+  dialog h2 { margin: 0 0 14px; font-size: 17px; }
+  dialog p { margin: 0 0 14px; color: var(--dim); font-size: 14px; }
+  .field { margin-bottom: 16px; }
+  .field > label, legend { display: block; font-weight: 600; font-size: 14px; margin-bottom: 5px; padding: 0; }
+  fieldset { border: 0; padding: 0; margin: 0 0 16px; min-width: 0; }
+  .hint { color: var(--dim); font-size: 13px; margin-top: 5px; }
+  input[type=text], input[type=url] { width: 100%; padding: 8px 10px; border: 1px solid var(--line-strong); border-radius: 7px; background: var(--panel); }
+  input:disabled { background: var(--sunk); color: var(--dim); }
+  .checks { display: flex; flex-wrap: wrap; gap: 8px; }
+  .checks label { display: inline-flex; align-items: center; gap: 7px; padding: 5px 11px; border: 1px solid var(--line-strong); border-radius: 7px; cursor: pointer; font-size: 14px; }
+  .checks label:has(:checked) { border-color: var(--acc); background: var(--acc-soft); }
+  .checks input { accent-color: var(--acc); margin: 0; }
+  .cmd { display: block; background: var(--sunk); border: 1px solid var(--line); border-radius: 7px; padding: 10px 12px; margin-bottom: 14px; user-select: all; }
+  .foot { display: flex; justify-content: flex-end; gap: 8px; margin-top: 20px; }
+
+  .panel { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 18px 20px; margin-bottom: 16px; }
+  .panel h2 { font-size: 15px; margin: 0 0 12px; }
+  .switch { display: flex; gap: 8px; align-items: center; margin-bottom: 14px; }
+  .switch input { accent-color: var(--acc); width: 16px; height: 16px; margin: 0; }
+  .results { list-style: none; margin: 14px 0 0; padding: 0; display: grid; gap: 6px; }
+
+  #msg { position: fixed; left: 50%; bottom: 28px; transform: translateX(-50%); background: var(--fg); color: var(--bg); padding: 9px 18px; border-radius: 8px; font-size: 14px; max-width: calc(100vw - 40px); border: 0; margin: 0; inset-block-start: auto; }
+
+  @media (max-width: 640px) {
+    .wrap { padding: 0 14px; }
+    .open { grid-template-columns: minmax(0, 1fr) auto; padding-left: 14px; }
+    .what { grid-column: 1 / -1; grid-row: 2; }
+    .line .quick { display: none; }
+    dl { grid-template-columns: 1fr; gap: 2px; }
+    dd { margin-bottom: 10px; }
+  }
+  @media (prefers-reduced-motion: reduce) { * { transition: none !important; } }
 </style>
 </head>
 <body>
-<main>
-  <h1>easyxray 合并订阅</h1>
-  <div class="dim">把几台 easyxray 服务器的节点合并成一个订阅，每个人一个订阅地址，可以限定协议和服务器。</div>
-
-  <h2>服务器</h2>
-  <div id="servers"></div>
-  <div class="card">
-    <div class="row">
-      <div style="flex: 0 1 160px"><input id="srvName" type="text" placeholder="名称，例如 日本"></div>
-      <div class="grow"><input id="srvUrl" type="url" placeholder="JSON 订阅地址 https://域名/s/令牌/json"></div>
-      <button class="primary" id="srvAdd">添加服务器</button>
-      <button id="srvRefresh">全部刷新</button>
-    </div>
-    <div class="dim" style="margin-top:6px">在服务器上运行 <code>ezx sub 用户</code> 查看 JSON 订阅地址。建议在每台服务器上建一个专门分享的用户。</div>
+<header>
+  <div class="wrap">
+    <div class="top"><h1>easyxray 合并订阅</h1><span class="sum" id="sum"></span></div>
+    <nav role="tablist" id="tabs"></nav>
   </div>
-
-  <h2>订阅</h2>
-  <div id="subs"></div>
-  <div class="card" id="subForm"></div>
-
-  <h2>掉线通知</h2>
-  <div class="card" id="notify"></div>
-</main>
-<div class="msg" id="msg"></div>
+</header>
+<main class="wrap" id="view" role="tabpanel"></main>
+<dialog id="dlg"></dialog>
+<div id="msg" popover="manual" role="status"></div>
 <script>
 let S = null;
+let tab = location.hash.slice(1);
+const opened = new Set(); // 展开的条目，重新渲染后保持
+const previews = {}; // 已经查看过的节点列表
 const $ = (id) => document.getElementById(id);
+
 function el(tag, attrs, ...kids) {
   const e = document.createElement(tag);
   for (const [k, v] of Object.entries(attrs || {})) {
@@ -607,155 +923,385 @@ function el(tag, attrs, ...kids) {
     else if (k.startsWith('on')) e.addEventListener(k.slice(2), v);
     else if (v !== false && v !== null && v !== undefined) e.setAttribute(k, v === true ? '' : v);
   }
-  for (const kid of kids.flat()) if (kid !== null && kid !== undefined && kid !== false) e.append(kid instanceof Node ? kid : document.createTextNode(String(kid)));
+  for (const kid of kids.flat(3)) if (kid !== null && kid !== undefined && kid !== false) e.append(kid instanceof Node ? kid : document.createTextNode(String(kid)));
   return e;
 }
-function toast(t) { const m = $('msg'); m.textContent = t; m.classList.add('show'); clearTimeout(toast.t); toast.t = setTimeout(() => m.classList.remove('show'), 2200); }
+const btn = (label, onclick, cls) => el('button', { type: 'button', class: 'btn ' + (cls || ''), onclick }, label);
+const tag = (kind, label) => el('span', { class: 'tag ' + kind }, label);
+
+function toast(t) {
+  const m = $('msg');
+  m.textContent = t;
+  if (m.matches(':popover-open')) m.hidePopover();
+  m.showPopover(); // 放在最上层，弹窗打开时也能看到
+  clearTimeout(toast.t);
+  toast.t = setTimeout(() => m.hidePopover(), 2600);
+}
+function copy(t) { navigator.clipboard.writeText(t).then(() => toast('已复制'), () => toast('复制失败，请手动选择')); }
+
+// ---------- 请求 ----------
+
 async function call(action, body) {
   const res = await fetch('/admin/api/' + action, { method: 'POST', headers: { 'Content-Type': 'application/json', 'X-Requested-With': 'easyxray' }, body: JSON.stringify(body || {}) });
   const data = await res.json().catch(() => ({ error: '服务器返回的不是 JSON' }));
-  if (!res.ok || data.error) { toast(data.error || ('请求失败：HTTP ' + res.status)); throw new Error(data.error); }
+  if (!res.ok || data.error) throw new Error(data.error || '请求失败：HTTP ' + res.status);
   return data;
 }
 async function load() {
-  const res = await fetch('/admin/api/state');
-  S = await res.json();
+  S = await (await fetch('/admin/api/state')).json();
   render();
 }
+// 执行一个操作，成功后刷新页面并提示，失败时提示原因
+async function act(action, body, done) {
+  try {
+    const r = await call(action, body);
+    await load();
+    if (done) toast(done);
+    return r;
+  } catch (e) {
+    toast(e.message);
+    return null;
+  }
+}
+// 修改用户后服务器很快会来同步，过一会儿自动刷新状态，最多 10 次
+let polls = 0;
+function watch() {
+  polls = 10;
+  clearTimeout(watch.t);
+  const step = async () => {
+    if (polls-- <= 0) return;
+    await load().catch(() => {});
+    if (Object.values(S.agents).some((a) => a.joined && a.pending)) watch.t = setTimeout(step, 2500);
+  };
+  watch.t = setTimeout(step, 2500);
+}
+
+// ---------- 弹窗 ----------
+
+// submit 返回 Promise，失败时把原因显示在弹窗里，不关闭
+function dialog(title, content, label, submit, opts) {
+  const d = $('dlg');
+  const error = el('div', { class: 'err', role: 'alert' });
+  const ok = label ? el('button', { class: 'btn main ' + (opts && opts.danger ? 'danger' : '') }, label) : null;
+  const form = el('form', {
+    onsubmit: async (e) => {
+      e.preventDefault();
+      if (ok) ok.disabled = true;
+      error.textContent = '';
+      try {
+        await submit(form);
+        d.close();
+      } catch (x) {
+        error.textContent = x.message;
+      }
+      if (ok) ok.disabled = false;
+    },
+  }, el('h2', {}, title), content, error, el('div', { class: 'foot' }, btn(label ? '取消' : '完成', () => d.close()), ok));
+  d.replaceChildren(form);
+  if (!d.open) d.showModal();
+}
+function ask(title, message, label, run) { dialog(title, el('p', {}, message), label, run, { danger: true }); }
+async function then(promise, done, sync) {
+  const r = await promise;
+  await load();
+  toast(done);
+  if (sync) watch();
+  return r;
+}
+
+function field(label, input, hint) {
+  input.id = 'f-' + (field.n = (field.n || 0) + 1);
+  return el('div', { class: 'field' }, el('label', { for: input.id }, label), input, hint ? el('div', { class: 'hint' }, hint) : null);
+}
+function checks(label, items, selected, group, hint) {
+  return el('fieldset', {}, el('legend', {}, label),
+    items.length ? el('div', { class: 'checks' }, items.map(([id, title]) => el('label', {}, el('input', { type: 'checkbox', value: id, 'data-group': group, checked: !selected || selected.includes(id) }), title))) : null,
+    hint ? el('div', { class: 'hint' }, hint) : null);
+}
+// 勾选的值；全部勾选且 all 为真时返回 null（以后新加的也包含）
+function picked(form, group, all) {
+  const boxes = [...form.querySelectorAll('input[data-group="' + group + '"]')];
+  const vals = boxes.filter((b) => b.checked).map((b) => b.value);
+  return all && vals.length === boxes.length ? null : vals;
+}
+
+// ---------- 文字 ----------
+
 function ago(ms) {
-  if (!ms) return '从未成功';
+  if (!ms) return '从未';
   const m = Math.round((Date.now() - ms) / 60000);
   return m < 1 ? '刚刚' : m < 60 ? m + ' 分钟前' : m < 1440 ? Math.round(m / 60) + ' 小时前' : Math.round(m / 1440) + ' 天前';
 }
 function protoTitle(id) { const p = S.protocols.find((x) => x[0] === id); return p ? p[1] : id; }
-function copy(t) { navigator.clipboard.writeText(t).then(() => toast('已复制'), () => toast('复制失败，请手动选择')); }
-function maskUrl(u) { return u.replace(/\\/s\\/([0-9a-f]{6})[0-9a-f]{26}\\/json$/, '/s/$1…/json'); }
+const protoText = (list) => (list ? list.map(protoTitle).join('、') : '全部协议');
+const serverName = (id) => (S.servers.find((x) => x.id === id) || { name: '已删除' }).name;
+
+// 用户在一台服务器上的状态：[样式, 文字]
+function userOn(u, id) {
+  const a = S.agents[id];
+  if (!a || !a.joined) return ['bad', '未接入'];
+  if (a.conflicts.includes(u.name)) return ['bad', '同名冲突'];
+  if (a.reported.includes(u.name) !== u.enabled) return ['warn', '等待同步'];
+  return u.enabled ? ['ok', ''] : ['', ''];
+}
+function userState(u) {
+  const all = u.servers.map((id) => userOn(u, id));
+  if (all.some((x) => x[0] === 'bad')) return tag('bad', '有问题');
+  if (all.some((x) => x[0] === 'warn')) return tag('warn', '等待同步');
+  return u.enabled ? tag('ok', '正常') : tag('', '已停用');
+}
+function serverState(s) {
+  const st = S.status[s.id];
+  if (S.monitor[s.id] || (st && !st.ok)) return ['bad', '有问题'];
+  if (!st) return ['', '还没有拉取'];
+  const a = S.agents[s.id];
+  if (a && a.joined && a.conflicts.length) return ['bad', '同名冲突'];
+  if (a && a.joined && a.pending) return ['warn', '等待同步'];
+  return ['ok', '正常'];
+}
+
+// ---------- 页面 ----------
+
+const TABS = [
+  ['users', '用户', () => (S.users ? S.users.length : null), viewUsers],
+  ['servers', '服务器', () => S.servers.length, viewServers],
+  ['subs', '共用订阅', () => S.subs.length, viewSubs],
+  ['notify', '掉线通知', () => null, viewNotify],
+];
 
 function render() {
-  const sv = $('servers');
-  sv.replaceChildren();
-  if (S.servers.length === 0) sv.append(el('div', { class: 'card dim' }, '还没有服务器，在下面添加。'));
-  for (const s of S.servers) {
-    const st = S.status[s.id];
-    let info;
-    if (!st) info = el('span', { class: 'dim' }, '还没有拉取');
-    else if (st.ok) info = el('span', { class: 'ok' }, '正常 · ' + st.nodes + ' 个节点 · ' + ago(st.fetchedAt) + '更新');
-    else info = el('span', { class: 'bad' }, '拉取失败：' + st.error + (st.nodes ? '（使用 ' + ago(st.fetchedAt) + '的 ' + st.nodes + ' 个节点）' : ''));
-    const mon = S.monitor[s.id];
-    sv.append(el('div', { class: 'card' },
-      el('div', { class: 'row' },
-        el('div', { class: 'grow' }, el('div', { class: 'name' }, s.name), el('code', { class: 'dim' }, maskUrl(s.url)), el('div', {}, info,
-          st && st.protocols && st.protocols.length ? el('span', { class: 'dim' }, ' · ' + st.protocols.map(protoTitle).join('、')) : null),
-          mon ? el('div', { class: 'bad' }, '检查发现问题：' + mon.reason + '（' + ago(mon.since) + '开始）') : null),
-        s !== S.servers[0] ? el('button', { title: '排在前面的服务器，故障切换时优先使用', onclick: async () => { await call('server-up', { id: s.id }); await load(); } }, '上移') : null,
-        el('button', { onclick: () => editServer(s) }, '修改'),
-        el('button', { onclick: async () => { await call('server-refresh', { id: s.id }); await load(); toast('已刷新'); } }, '刷新'),
-        el('button', { class: 'danger', onclick: async () => { if (confirm('删除服务器「' + s.name + '」？订阅里将不再有它的节点')) { await call('server-del', { id: s.id }); await load(); } } }, '删除'))));
-  }
-
-  const sb = $('subs');
-  sb.replaceChildren();
-  if (S.subs.length === 0) sb.append(el('div', { class: 'card dim' }, '还没有订阅，在下面添加。'));
-  for (const sub of S.subs) {
-    const base = S.base + '/s/' + sub.token;
-    const desc = (sub.protocols ? sub.protocols.map(protoTitle).join('、') : '全部协议') + ' · ' +
-      (sub.servers ? sub.servers.map((id) => (S.servers.find((x) => x.id === id) || { name: '?' }).name).join('、') : '全部服务器');
-    const preview = el('div');
-    sb.append(el('div', { class: 'card' },
-      el('div', { class: 'row' },
-        el('div', { class: 'grow' }, el('div', { class: 'name' }, sub.name), el('div', { class: 'dim' }, desc)),
-        el('button', { onclick: () => subForm(sub) }, '修改'),
-        el('button', { onclick: async () => {
-          const r = await fetch('/admin/api/preview?id=' + encodeURIComponent(sub.id)).then((x) => x.json());
-          preview.replaceChildren(r.nodes && r.nodes.length ? el('ul', { class: 'preview' }, r.nodes.map((n) => el('li', {}, n.name))) : el('div', { class: 'dim' }, '没有节点'));
-        } }, '预览节点'),
-        el('button', { onclick: async () => { if (confirm('重置「' + sub.name + '」的订阅地址？旧地址立即失效')) { await call('sub-token', { id: sub.id }); await load(); toast('已重置，请把新地址发给对方'); } } }, '重置地址'),
-        el('button', { class: 'danger', onclick: async () => { if (confirm('删除订阅「' + sub.name + '」？对方将无法再更新订阅')) { await call('sub-del', { id: sub.id }); await load(); } } }, '删除')),
-      el('div', { class: 'links' },
-        el('div', { class: 'row' }, el('span', { class: 'dim', style: 'width:72px' }, '通用订阅'), el('code', { class: 'grow' }, base), el('button', { onclick: () => copy(base) }, '复制')),
-        el('div', { class: 'row' }, el('span', { class: 'dim', style: 'width:72px' }, 'mihomo'), el('code', { class: 'grow' }, base + '/mihomo'), el('button', { onclick: () => copy(base + '/mihomo') }, '复制'))),
-      preview));
-  }
-  subForm(null);
-  notifyForm();
+  if (!TABS.some((t) => t[0] === tab)) tab = S.servers.length === 0 ? 'servers' : S.users ? 'users' : 'subs';
+  const bad = S.servers.filter((s) => serverState(s)[0] === 'bad').length;
+  $('sum').textContent = S.servers.length === 0 ? '' : bad ? bad + ' 台服务器有问题' : S.servers.length + ' 台服务器正常';
+  $('sum').className = 'sum' + (bad ? ' err' : '');
+  $('tabs').replaceChildren(...TABS.map(([id, title, count]) => el('button', {
+    type: 'button', role: 'tab', 'aria-selected': String(id === tab),
+    onclick: () => { tab = id; history.replaceState(null, '', '#' + id); render(); },
+  }, title, count() === null ? null : el('span', { class: 'n' + (id === 'servers' && bad ? ' alert' : '') }, count()))));
+  // 正在通知页填写时不重画，以免丢掉输入
+  if (tab === 'notify' && $('view').dataset.tab === 'notify' && $('view').contains(document.activeElement)) return;
+  $('view').dataset.tab = tab;
+  $('view').replaceChildren(...TABS.find((t) => t[0] === tab)[3]());
 }
 
-function notifyForm() {
-  const n = S.notify;
-  const chat = el('input', { type: 'text', placeholder: 'Chat ID', value: n.chatId });
-  const on = el('input', { type: 'checkbox', checked: n.enabled });
-  const found = el('div');
-  const save = async () => { await call('notify-save', { enabled: on.checked, chatId: chat.value }); await load(); };
-  $('notify').replaceChildren(
-    n.tokenSet ? '' : el('div', { class: 'bad' }, '还没有设置机器人令牌：在 Worker 的「变量和机密」里添加机密 TELEGRAM_BOT_TOKEN。'),
-    el('div', { class: 'dim' }, '每 5 分钟检查一次每台服务器的订阅和 TCP 端口，连续两次失败发 Telegram 通知，恢复后再发一条。查不了 Hysteria2（UDP），也发现不了在国内被墙。'),
-    el('div', { class: 'row', style: 'margin-top:8px' },
-      el('label', { class: 'chk' }, on, '开启通知'),
-      el('div', { style: 'flex: 0 1 180px' }, chat),
-      el('button', { class: 'primary', onclick: async () => { await save(); toast('已保存'); } }, '保存'),
-      el('button', { onclick: async () => {
-        const r = await call('notify-chats', {});
-        found.replaceChildren(r.chats.length
-          ? el('div', { class: 'row', style: 'margin-top:8px' }, el('span', { class: 'dim' }, '选择接收通知的人：'), r.chats.map((c) => el('button', { onclick: () => { chat.value = c.id; on.checked = true; toast('已填入，请点保存'); } }, c.name + (c.username ? ' @' + c.username : ''))))
-          : el('div', { class: 'dim', style: 'margin-top:8px' }, '没有找到。先在 Telegram 里给机器人发一条消息，再点一次。'));
-      } }, '查找 Chat ID'),
-      el('button', { onclick: async () => { await save(); await call('notify-test', {}); toast('已发送，请看 Telegram'); } }, '发送测试通知'),
-      el('button', { onclick: async () => {
-        toast('正在检查…');
-        const r = await call('check', {});
-        found.replaceChildren(...r.results.map((x) => el('div', { class: x.problems.length ? 'bad' : 'ok' }, x.name + '：' + (x.problems.join('；') || '正常'))));
-      } }, '立即检查')),
-    found);
-}
+function head(text, ...buttons) { return el('div', { class: 'head' }, el('p', {}, text), el('div', { class: 'btns' }, buttons)); }
+function empty(title, text, button) { return el('div', { class: 'list' }, el('div', { class: 'empty' }, el('b', {}, title), text, button ? el('div', {}, button) : null)); }
 
-function editServer(s) {
-  const name = prompt('服务器名称', s.name);
-  if (name === null) return;
-  const url = prompt('JSON 订阅地址', s.url);
-  if (url === null) return;
-  call('server-update', { id: s.id, name, url }).then(load);
+// 一行：点击展开详情，右边可以放一个常用操作
+function item(id, name, note, what, state, quick, more) {
+  const isOpen = opened.has(id);
+  const toggle = () => { if (opened.has(id)) opened.delete(id); else opened.add(id); render(); $('row-' + id).focus(); };
+  return el('div', { class: 'item' },
+    el('div', { class: 'line' },
+      el('button', { type: 'button', class: 'open', id: 'row-' + id, 'aria-expanded': String(isOpen), onclick: toggle },
+        el('span', { class: 'who' }, el('b', {}, name), note ? el('span', {}, note) : null),
+        el('span', { class: 'what' }, what),
+        el('span', { class: 'state' }, state, el('span', { class: 'arrow' }))),
+      quick ? el('span', { class: 'quick' }, quick) : null),
+    isOpen ? el('div', { class: 'more' }, more()) : null);
 }
-
-function checks(items, selected, prefix) {
-  return items.map(([id, title]) => el('label', { class: 'chk' }, el('input', { type: 'checkbox', value: id, 'data-group': prefix, checked: !selected || selected.includes(id) }), title));
-}
-
-function subForm(sub) {
-  const f = $('subForm');
-  const name = el('input', { type: 'text', placeholder: '名称，例如 小王', value: sub ? sub.name : '' });
-  const protos = checks(S.protocols, sub ? sub.protocols : null, 'p');
-  const servers = checks(S.servers.map((s) => [s.id, s.name]), sub ? sub.servers : null, 's');
-  const picked = (group, all) => {
-    const boxes = [...f.querySelectorAll('input[data-group="' + group + '"]')];
-    const vals = boxes.filter((b) => b.checked).map((b) => b.value);
-    return vals.length === boxes.length && all ? null : vals;
+function facts(pairs) { return el('dl', {}, pairs.filter(Boolean).map(([k, v]) => [el('dt', {}, k), el('dd', {}, v)])); }
+function copyLine(text) { return el('div', { class: 'copy' }, el('code', {}, text), el('button', { type: 'button', class: 'link', onclick: () => copy(text) }, '复制')); }
+function nodeLine(id) {
+  const show = async () => {
+    const r = await (await fetch('/admin/api/preview?id=' + encodeURIComponent(id))).json();
+    previews[id] = (r.nodes || []).map((n) => n.name);
+    render();
   };
-  const submit = async () => {
-    const body = { name: name.value, protocols: picked('p', true), servers: picked('s', true) };
-    if (sub) body.id = sub.id;
-    await call(sub ? 'sub-update' : 'sub-add', body);
+  if (!previews[id]) return el('button', { type: 'button', class: 'link', onclick: show }, '查看节点');
+  return previews[id].length ? previews[id].join('、') : '没有节点';
+}
+function subFacts(token, id) {
+  const base = S.base + '/s/' + token;
+  return [['通用订阅', copyLine(base)], ['mihomo', copyLine(base + '/mihomo')], ['节点', nodeLine(id)]];
+}
+
+// ---------- 用户 ----------
+
+function viewUsers() {
+  if (!S.users) return [empty('还没有绑定 D1 数据库', '在 Worker 的「绑定」里添加 D1 数据库，变量名 DB，就可以在这里统一管理各台服务器的用户。')];
+  const joined = S.servers.some((s) => S.agents[s.id] && S.agents[s.id].joined);
+  if (!joined) return [empty('先接入一台服务器', '接入后，在这里添加的用户会自动建到服务器上。', btn('去接入服务器', () => { tab = 'servers'; render(); }, 'main'))];
+  const add = btn('添加用户', () => userDialog(null), 'main');
+  if (S.users.length === 0) return [empty('还没有用户', '添加后，选中的服务器会自动建好这个用户。', add)];
+  return [
+    head('每人一个订阅地址，在每台服务器上有独立的凭据。', btn('全部同步', () => act('users-sync', {}, '已通知所有服务器').then((r) => r && watch())), add),
+    el('div', { class: 'list' }, S.users.map((u) => item(
+      u.id, u.name, u.note, u.servers.map(serverName).join('、') + ' · ' + protoText(u.protocols), userState(u),
+      btn('复制订阅', () => copy(S.base + '/s/' + u.token)),
+      () => [
+        facts([
+          ['服务器', u.servers.map((id) => { const [kind, t] = userOn(u, id); return tag(kind, serverName(id) + (t ? '（' + t + '）' : '')); })],
+          ['协议', protoText(u.protocols)],
+          ...subFacts(u.token, u.id),
+        ]),
+        el('div', { class: 'btns' },
+          btn('修改', () => userDialog(u)),
+          btn('重置订阅地址', () => ask('重置「' + u.name + '」的订阅地址？', '旧地址立即失效，需要把新地址发给对方。已经导入的节点不受影响。', '重置', () => then(call('user-token', { id: u.id }), '已重置，请把新地址发给对方'))),
+          u.enabled
+            ? btn('停用', () => ask('停用「' + u.name + '」？', '节点和订阅都会失效，以后可以重新启用。所在服务器上其他人的连接会断开一下。', '停用', () => then(call('user-enable', { id: u.id, enabled: false }), '已停用', true)))
+            : btn('启用', () => act('user-enable', { id: u.id, enabled: true }, '已启用').then((r) => r && watch())),
+          btn('删除', () => ask('删除「' + u.name + '」？', '节点和订阅都会失效，无法恢复。所在服务器上其他人的连接会断开一下。', '删除', () => then(call('user-del', { id: u.id }), '已删除', true)), 'danger')),
+      ]))),
+  ];
+}
+
+function userDialog(u) {
+  const name = el('input', { type: 'text', placeholder: 'xiaowang', value: u ? u.name : '', disabled: Boolean(u), maxlength: 32, autocapitalize: 'off', autocomplete: 'off', spellcheck: 'false' });
+  const note = el('input', { type: 'text', placeholder: '小王', value: u ? u.note : '', autocomplete: 'off' });
+  const list = S.servers.filter((s) => S.agents[s.id] && (S.agents[s.id].joined || (u && u.servers.includes(s.id))));
+  dialog(u ? '修改用户' : '添加用户', [
+    field('用户名', name, u ? '用户名不能修改' : '英文字母、数字和 . _ -'),
+    field('备注（可选）', note),
+    checks('服务器', list.map((s) => [s.id, s.name]), u ? u.servers : null, 's', list.length < S.servers.length ? '没有接入的服务器不显示，先在「服务器」中接入' : u ? '取消勾选会从那台服务器上删除这个用户' : ''),
+    checks('协议', S.protocols, u ? u.protocols : null, 'p', '只影响订阅里列出哪些节点'),
+  ], u ? '保存' : '添加', (form) => then(
+    call(u ? 'user-update' : 'user-add', { id: u ? u.id : undefined, name: name.value, note: note.value, servers: picked(form, 's'), protocols: picked(form, 'p', true) })
+      .then(() => { if (u) delete previews[u.id]; }), u ? '已保存' : '已添加，正在同步到服务器', true));
+}
+
+// ---------- 服务器 ----------
+
+function viewServers() {
+  const add = btn('添加服务器', () => serverDialog(null), 'main');
+  if (S.servers.length === 0) return [empty('还没有服务器', '添加 easyxray 服务器的 JSON 订阅地址。', add)];
+  const allJoined = !S.users || S.servers.every((s) => S.agents[s.id] && S.agents[s.id].joined);
+  return [
+    head('排在前面的服务器，故障切换时优先使用。', btn('全部刷新', () => { toast('正在刷新…'); act('server-refresh', {}, '已刷新'); }), add),
+    el('div', { class: 'list' }, S.servers.map((s, i) => {
+      const st = S.status[s.id];
+      const mon = S.monitor[s.id];
+      const a = S.agents[s.id];
+      const joined = a && a.joined;
+      const host = new URL(s.url).host;
+      const sync = !joined ? '未接入' : [tag(a.pending ? 'warn' : 'ok', a.pending ? '等待同步' : '已同步'), a.reported.length + ' 个用户，' + ago(a.lastSeen) + '联系过',
+        a.conflicts.length ? el('div', { class: 'err' }, '服务器上已有同名用户，没有添加：' + a.conflicts.join('、')) : null];
+      return item(s.id, s.name, '', host + (st ? ' · ' + st.nodes + ' 个节点' : '') + (S.users ? (joined ? ' · ' + a.reported.length + ' 个用户' : ' · 未接入用户管理') : ''), tag(...serverState(s)),
+        // 有服务器没接入时，其他行也留出按钮的位置，保持对齐
+        !allJoined ? (joined ? ' ' : btn('接入', () => joinDialog(s))) : null,
+        () => [
+          facts([
+            mon ? ['问题', el('span', { class: 'err' }, mon.reason + '（' + ago(mon.since) + '开始）')] : null,
+            ['节点', !st ? '还没有拉取' : [st.ok ? null : el('div', { class: 'err' }, '拉取失败：' + st.error), st.nodes + ' 个，' + ago(st.fetchedAt) + '更新', st.protocols.length ? '（' + st.protocols.map(protoTitle).join('、') + '）' : '']],
+            S.users ? ['用户同步', sync] : null,
+            ['订阅来源', el('code', {}, 'https://' + host + '/s/' + s.url.split('/s/')[1].slice(0, 6) + '…/json')],
+          ]),
+          el('div', { class: 'btns' },
+            btn('修改', () => serverDialog(s)),
+            btn('刷新', () => act('server-refresh', { id: s.id }, '已刷新')),
+            i > 0 ? btn('上移', () => act('server-up', { id: s.id }, '已上移')) : null,
+            S.users ? btn(joined ? '重新接入' : '接入', () => (joined
+              ? ask('重新接入「' + s.name + '」？', '会生成新密钥，旧密钥立即失效，需要在服务器上重新运行命令。已有用户不受影响。', '生成新密钥', () => { setTimeout(() => joinDialog(s)); return Promise.resolve(); })
+              : joinDialog(s))) : null,
+            btn('删除', () => ask('删除服务器「' + s.name + '」？', '所有订阅里都不再有它的节点。' + (joined && a.reported.length ? '服务器上由这里添加的 ' + a.reported.length + ' 个用户不会自动删除。' : ''), '删除', () => then(call('server-del', { id: s.id }), '已删除')), 'danger')),
+        ]);
+    })),
+  ];
+}
+
+function serverDialog(s) {
+  const name = el('input', { type: 'text', placeholder: '日本', value: s ? s.name : '', autocomplete: 'off' });
+  const url = el('input', { type: 'url', placeholder: 'https://域名/s/令牌/json', value: s ? s.url : '', autocomplete: 'off' });
+  dialog(s ? '修改服务器' : '添加服务器', [
+    field('名称', name, '显示在节点名里，例如「日本_Hysteria2」'),
+    field('JSON 订阅地址', url, ['在服务器上运行 ', el('code', {}, 'ezx sub 用户'), ' 查看。用于共用订阅和掉线检查']),
+  ], s ? '保存' : '添加', async () => {
+    await call(s ? 'server-update' : 'server-add', { id: s ? s.id : undefined, name: name.value, url: url.value.trim() });
     await load();
-    toast(sub ? '已保存' : '已添加');
-  };
-  f.replaceChildren(
-    el('div', { class: 'name' }, sub ? '修改订阅：' + sub.name : '添加订阅'),
-    el('div', { style: 'margin:8px 0' }, name),
-    el('div', {}, el('span', { class: 'dim' }, '协议：'), protos),
-    el('div', {}, el('span', { class: 'dim' }, '服务器：'), servers.length ? servers : el('span', { class: 'dim' }, '先添加服务器')),
-    el('div', { class: 'dim', style: 'margin:4px 0 8px' }, '全部勾选时，以后新加的服务器和协议也会自动包含。'),
-    el('div', { class: 'row' }, el('button', { class: 'primary', onclick: submit }, sub ? '保存' : '添加订阅'), sub ? el('button', { onclick: () => subForm(null) }, '取消') : null));
+    await call('server-refresh', { id: s ? s.id : S.servers[S.servers.length - 1].id });
+    await then(Promise.resolve(), s ? '已保存' : '已添加');
+  });
 }
 
-$('srvAdd').addEventListener('click', async () => {
-  await call('server-add', { name: $('srvName').value, url: $('srvUrl').value.trim() });
-  $('srvName').value = ''; $('srvUrl').value = '';
-  await load();
-  const last = S.servers[S.servers.length - 1];
-  if (last) { await call('server-refresh', { id: last.id }); await load(); }
-  toast('已添加');
-});
-$('srvRefresh').addEventListener('click', async () => { await call('server-refresh', {}); await load(); toast('已刷新'); });
-load();
+async function joinDialog(s) {
+  try {
+    const cmd = 'ezx worker join ' + S.base + ' ' + (await call('agent-key', { id: s.id })).key;
+    dialog('接入「' + s.name + '」', [
+      el('p', {}, '在这台服务器上用 root 运行下面的命令。密钥只显示这一次，不要发给别人。'),
+      el('code', { class: 'cmd' }, cmd),
+      btn('复制命令', () => copy(cmd), 'main'),
+    ]);
+    $('dlg').addEventListener('close', () => load().then(watch), { once: true });
+  } catch (e) {
+    toast(e.message);
+  }
+}
+
+// ---------- 共用订阅 ----------
+
+function viewSubs() {
+  const add = btn('添加订阅', () => subDialog(null), 'main');
+  if (S.subs.length === 0) return [empty('还没有共用订阅', '订阅里的人共用每台服务器上同一个用户的节点。', S.servers.length ? add : null)];
+  return [
+    head('订阅里的人共用每台服务器上同一个用户的节点，不能单独停用节点。', add),
+    el('div', { class: 'list' }, S.subs.map((sub) => item(
+      sub.id, sub.name, '', (sub.servers ? sub.servers.map(serverName).join('、') || '没有服务器' : '全部服务器') + ' · ' + protoText(sub.protocols), null,
+      btn('复制订阅', () => copy(S.base + '/s/' + sub.token)),
+      () => [
+        facts([
+          ['服务器', sub.servers ? sub.servers.map(serverName).join('、') || '没有服务器' : '全部，以后新加的也包含'],
+          ['协议', protoText(sub.protocols)],
+          ...subFacts(sub.token, sub.id),
+        ]),
+        el('div', { class: 'btns' },
+          btn('修改', () => subDialog(sub)),
+          btn('重置订阅地址', () => ask('重置「' + sub.name + '」的订阅地址？', '旧地址立即失效，需要把新地址发给对方。已经导入的节点不受影响。', '重置', () => then(call('sub-token', { id: sub.id }), '已重置，请把新地址发给对方'))),
+          btn('删除', () => ask('删除订阅「' + sub.name + '」？', '对方将无法再更新订阅，已经导入的节点仍然可以使用。', '删除', () => then(call('sub-del', { id: sub.id }), '已删除')), 'danger')),
+      ]))),
+  ];
+}
+
+function subDialog(sub) {
+  const name = el('input', { type: 'text', placeholder: '朋友', value: sub ? sub.name : '', autocomplete: 'off' });
+  dialog(sub ? '修改订阅' : '添加订阅', [
+    field('名称', name),
+    checks('服务器', S.servers.map((s) => [s.id, s.name]), sub ? sub.servers : null, 's'),
+    checks('协议', S.protocols, sub ? sub.protocols : null, 'p', '全部勾选时，以后新加的服务器和协议也会自动包含'),
+  ], sub ? '保存' : '添加', (form) => then(
+    call(sub ? 'sub-update' : 'sub-add', { id: sub ? sub.id : undefined, name: name.value, servers: picked(form, 's', true), protocols: picked(form, 'p', true) })
+      .then(() => { if (sub) delete previews[sub.id]; }), sub ? '已保存' : '已添加'));
+}
+
+// ---------- 掉线通知 ----------
+
+function viewNotify() {
+  const n = S.notify;
+  const chat = el('input', { type: 'text', placeholder: '123456789', value: n.chatId, inputmode: 'numeric', autocomplete: 'off' });
+  const on = el('input', { type: 'checkbox', checked: n.enabled });
+  const people = el('div');
+  const results = el('ul', { class: 'results' });
+  const body = () => ({ enabled: on.checked, chatId: chat.value });
+  const run = async (f) => { try { await f(); } catch (e) { toast(e.message); } };
+  const find = () => run(async () => {
+    const r = await call('notify-chats', {});
+    people.replaceChildren(r.chats.length
+      ? el('div', { class: 'btns', style: 'margin-top:10px' }, r.chats.map((c) => btn(c.name + (c.username ? ' @' + c.username : ''), () => { chat.value = c.id; on.checked = true; people.replaceChildren(); toast('已填入，请保存'); })))
+      : el('div', { class: 'hint' }, '没有找到。先在 Telegram 里给机器人发一条消息，再查找一次。'));
+  });
+  return [
+    n.tokenSet ? null : el('div', { class: 'note' }, '还没有设置机器人令牌：在 Worker 的「变量和机密」里添加机密 TELEGRAM_BOT_TOKEN。'),
+    el('section', { class: 'panel' },
+      el('h2', {}, 'Telegram 通知'),
+      el('label', { class: 'switch' }, on, '服务器掉线和恢复时通知我'),
+      field('Chat ID', chat),
+      people,
+      el('div', { class: 'btns', style: 'margin-top:14px' },
+        btn('保存', () => run(async () => { await call('notify-save', body()); toast('已保存'); }), 'main'),
+        btn('查找 Chat ID', find),
+        btn('发送测试通知', () => run(async () => { await call('notify-save', body()); await call('notify-test', {}); toast('已发送，请看 Telegram'); })))),
+    el('section', { class: 'panel' },
+      el('h2', {}, '检查服务器'),
+      el('div', { class: 'hint', style: 'margin:0 0 12px' }, '每 5 分钟检查一次订阅和 TCP 端口，连续两次失败才通知。查不了 Hysteria2（UDP），也发现不了在国内被墙。'),
+      btn('立即检查', () => run(async () => {
+        results.replaceChildren(el('li', { class: 'hint' }, '正在检查…'));
+        const r = await call('check', {});
+        results.replaceChildren(...r.results.map((x) => el('li', {}, tag(x.problems.length ? 'bad' : 'ok', x.name + '：' + (x.problems.join('；') || '正常')))));
+      })), results),
+  ].filter(Boolean);
+}
+
+addEventListener('hashchange', () => { tab = location.hash.slice(1); render(); });
+load().catch(() => { $('view').replaceChildren(empty('没有读到数据', '请刷新页面重试。')); });
 </script>
 </body>
 </html>`;

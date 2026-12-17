@@ -122,6 +122,7 @@ WantedBy=multi-user.target
 EOF
     systemctl daemon-reload
     systemctl enable easyxray >/dev/null 2>&1
+    worker_units
 }
 
 # Nginx 工作进程的用户：系统自带的版本是 www-data，nginx.org 官方源的版本是 nginx

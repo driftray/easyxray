@@ -7,6 +7,9 @@ user_exists() {
     [[ -n "$(jq -r --arg e "$1" '.users[] | select(.email == $e) | .email' "${EZ_STATE}")" ]]
 }
 
+# 由 Worker 管理的用户（见 lib/worker.sh）
+user_managed() { [[ "$(jq -r --arg e "$1" '.users[] | select(.email == $e) | .managed // false' "${EZ_STATE}")" == "true" ]]; }
+
 # 不填邮箱时生成 8 位随机前缀 @xray.fake，保证不重复
 new_fake_email() {
     local email
@@ -37,5 +40,5 @@ user_del_state() {
 }
 
 user_list() {
-    jq -r '.users[] | "\(.email)\t\(.uuid)"' "${EZ_STATE}" | column -t -s $'\t'
+    jq -r '.users[] | "\(.email)\t\(.uuid)" + (if .managed then "\tWorker" else "" end)' "${EZ_STATE}" | column -t -s $'\t'
 }
