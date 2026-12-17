@@ -12,6 +12,8 @@
 // 一台服务器上的所有共用订阅用的是同一个用户（共用账户）。
 // 部署方法见同目录的 README.md。
 
+// 管理页面自己的版本，和 easyxray 的版本无关。修改时同时改 VERSION 文件，已部署的页面靠它检查新版本
+const WORKER_VERSION = '2.0.0';
 const PROTOCOLS = [
   ['reality-vision', 'Reality-Vision'],
   ['hysteria2', 'Hysteria2'],
@@ -30,7 +32,8 @@ const ADMIN_USER = 'admin';
 const USER_DOMAIN = '@xray.fake'; // 服务器上的用户是「用户名@xray.fake」
 const MAX_REPORT = 4 * 1024 * 1024;
 const RELEASES_URL = 'https://github.com/driftray/easyxray/releases/latest';
-const LATEST_MS = 6 * 60 * 60 * 1000; // 多久检查一次 easyxray 新版本
+const WORKER_VERSION_URL = 'https://raw.githubusercontent.com/driftray/easyxray/main/extras/worker/VERSION';
+const LATEST_MS = 6 * 60 * 60 * 1000; // 多久检查一次 easyxray 和管理页面的新版本
 const UPGRADE_TIMEOUT_MS = 20 * 60 * 1000; // 通知升级后多久没有结果算失败
 const TEST_URL = 'https://www.gstatic.com/generate_204';
 
@@ -141,7 +144,7 @@ async function sameSecret(a, b) {
 
 // ---------- 配置与节点缓存 ----------
 //
-// 保存在 settings 表，值是 JSON：config 配置，monitor 掉线检查的状态，latest 最新版本，cache:服务器 id 共用节点
+// 保存在 settings 表，值是 JSON：config 配置，monitor 掉线检查的状态，latest 和 latestWorker 最新版本，cache:服务器 id 共用节点
 
 async function getSetting(env, key) {
   const r = await (await db(env)).prepare('SELECT value FROM settings WHERE key = ?').bind(key).first();
@@ -395,15 +398,21 @@ function newer(a, b) {
 
 // 官方仓库的最新版本；查不到时沿用上次的
 async function checkLatest(env, force) {
-  const old = await getSetting(env, 'latest');
-  if (!force && old && Date.now() - old.at < LATEST_MS) return;
-  try {
-    const res = await fetch(RELEASES_URL, { redirect: 'manual', headers: { 'User-Agent': 'easyxray-merge' }, signal: AbortSignal.timeout(FETCH_TIMEOUT_MS) });
-    const m = (res.headers.get('Location') || '').match(/\/tag\/v(\d+\.\d+\.\d+)$/);
-    if (m) await putSetting(env, 'latest', { version: m[1], at: Date.now() });
-  } catch (e) {
-    console.error('检查 easyxray 新版本失败：' + e.message);
-  }
+  const all = await allSettings(env);
+  const check = async (key, url, find) => {
+    if (!force && all[key] && Date.now() - all[key].at < LATEST_MS) return;
+    try {
+      const res = await fetch(url, { redirect: 'manual', headers: { 'User-Agent': 'easyxray-merge' }, signal: AbortSignal.timeout(FETCH_TIMEOUT_MS) });
+      const m = (await find(res)).match(/^\d+\.\d+\.\d+$/);
+      if (m) await putSetting(env, key, { version: m[0], at: Date.now() });
+    } catch (e) {
+      console.error('检查新版本失败：' + e.message);
+    }
+  };
+  await Promise.all([
+    check('latest', RELEASES_URL, (res) => (res.headers.get('Location') || '').split('/tag/v')[1] || ''),
+    check('latestWorker', WORKER_VERSION_URL, async (res) => (res.ok ? (await res.text()).slice(0, 20).trim() : '')),
+  ]);
 }
 
 // 服务器报上来的是累计值，和上次的差就是新增的用量，所以重复上报、漏报一次都不会算错。
@@ -463,6 +472,23 @@ async function usageSummary(d) {
     u.usedAt = Math.max(u.usedAt, r.used_at);
   }
   return out;
+}
+
+// 看板用的每天用量：{ days: 最近 USAGE_DAYS 天的日期, servers: { id: [每天] }, users: { id: [每天] } }
+const USAGE_DAYS = 90;
+async function usageByDay(d) {
+  const now = Date.now();
+  const days = Array.from({ length: USAGE_DAYS }, (_, i) => dayOf(now - (USAGE_DAYS - 1 - i) * DAY_MS));
+  const at = new Map(days.map((x, i) => [x, i]));
+  const read = async (col) => {
+    const out = {};
+    for (const r of await rows(d.prepare('SELECT ' + col + ' AS id, day, SUM(up + down) AS n FROM usage_daily WHERE day >= ? GROUP BY ' + col + ', day').bind(days[0]))) {
+      if (at.has(r.day)) (out[r.id] = out[r.id] || days.map(() => 0))[at.get(r.day)] = r.n;
+    }
+    return out;
+  };
+  const [servers, users] = await Promise.all([read('server_id'), read('user_id')]);
+  return { days, servers, users };
 }
 
 // 通知服务器来同步。请求里不带任何内容；失败也不要紧，定时任务会再试，服务器每 10 分钟也会自己来
@@ -987,6 +1013,7 @@ async function api(req, env, ctx, url, action) {
     return json(result);
   }
   if (req.method === 'GET' && action === 'state') return json(await state(env, url));
+  if (req.method === 'GET' && action === 'usage') return json(await usageByDay(await db(env)));
   if (req.method === 'GET' && action === 'preview') {
     const cfg = await loadConfig(env);
     const id = url.searchParams.get('id');
@@ -1023,6 +1050,7 @@ async function state(env, url) {
   return {
     base: url.origin, protocols: PROTOCOLS, servers: cfg.servers, subs: cfg.subs, status, monitor: all.monitor || {}, users, agents,
     sharedUsage: usage[SHARED] || none, notify: { ...cfg.notify, tokenSet: Boolean(env.TELEGRAM_BOT_TOKEN) }, latest: all.latest ? all.latest.version : '',
+    worker: WORKER_VERSION, workerLatest: all.latestWorker ? all.latestWorker.version : '', workerNew: Boolean(all.latestWorker && newer(all.latestWorker.version, WORKER_VERSION)),
   };
 }
 
@@ -1120,6 +1148,9 @@ async function mutate(env, ctx, cfg, action, b) {
       await saveConfig(env, cfg);
       return { ok: true };
     }
+    case 'check-latest':
+      await checkLatest(env, true);
+      return { ok: true };
     case 'check': {
       const all = await allSettings(env);
       const targets = await checkTargets(env);
@@ -1199,6 +1230,8 @@ const ADMIN_HTML = `<!DOCTYPE html>
     --bg: #f4f6f5; --panel: #fff; --sunk: #f4f6f5; --line: #dfe4e2; --line-strong: #c3ccc8;
     --fg: #17211e; --dim: #5d6b66; --acc: #0b6b53; --acc-fg: #fff; --acc-soft: #e2f0eb;
     --ok: #16794f; --warn: #8f5a00; --bad: #b3261e; --warn-soft: #fbf0da; --bad-soft: #fbe6e4;
+    /* 图表：按固定顺序使用，相邻颜色对色盲也能区分；s0 是「其他」 */
+    --s0: #9aa39f; --s1: #257de0; --s2: #f47230; --s3: #00b894; --s4: #f2a600; --s5: #ee7fac; --s6: #008a17; --s7: #6a4ce2; --s8: #ec4647;
     --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
   }
   @media (prefers-color-scheme: dark) {
@@ -1206,20 +1239,23 @@ const ADMIN_HTML = `<!DOCTYPE html>
       --bg: #101513; --panel: #181f1c; --sunk: #111714; --line: #2a3430; --line-strong: #43514b;
       --fg: #e4ebe8; --dim: #94a39d; --acc: #4cc49d; --acc-fg: #07231a; --acc-soft: #16332a;
       --ok: #55c796; --warn: #e3b04b; --bad: #f28b82; --warn-soft: #33290f; --bad-soft: #3a1c1a;
+      --s0: #7d8a85; --s1: #338ced; --s2: #e76624; --s3: #00a888; --s4: #d28e05; --s5: #e24d8b; --s6: #0aac23; --s7: #9887ef; --s8: #eb6263;
     }
   }
   * { box-sizing: border-box; }
+  [hidden] { display: none !important; }
   body { margin: 0; font: 15px/1.55 -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif; color: var(--fg); background: var(--bg); }
   button, input { font: inherit; color: inherit; }
   :focus-visible { outline: 2px solid var(--acc); outline-offset: 2px; }
-  .wrap { max-width: 920px; margin: 0 auto; padding: 0 20px; }
+  .wrap { max-width: 1040px; margin: 0 auto; padding: 0 20px; }
 
   header { background: var(--panel); border-bottom: 1px solid var(--line); position: sticky; top: 0; z-index: 2; }
-  .top { display: flex; align-items: baseline; gap: 12px; padding-top: 16px; }
+  .top { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 14px; padding: 12px 0; }
+  .top .seg { margin-left: auto; }
   .top h1 { font-size: 17px; margin: 0; font-weight: 650; }
   .top .sum { color: var(--dim); font-size: 13px; }
   .top .sum.err { color: var(--bad); }
-  nav { display: flex; gap: 24px; margin-top: 10px; overflow-x: auto; }
+  nav { display: flex; gap: 24px; margin-bottom: 18px; border-bottom: 1px solid var(--line); overflow-x: auto; }
   nav button { background: none; border: 0; border-bottom: 2px solid transparent; padding: 8px 0 10px; color: var(--dim); cursor: pointer; white-space: nowrap; }
   nav button:hover { color: var(--fg); }
   nav button[aria-selected=true] { color: var(--fg); font-weight: 600; border-color: var(--acc); }
@@ -1227,7 +1263,7 @@ const ADMIN_HTML = `<!DOCTYPE html>
   nav .n { color: var(--dim); font-weight: 400; margin-left: 5px; font-variant-numeric: tabular-nums; }
   nav .alert::after { content: ""; display: inline-block; width: 7px; height: 7px; border-radius: 50%; background: var(--bad); margin-left: 5px; vertical-align: 2px; }
 
-  main.wrap { padding-top: 24px; padding-bottom: 80px; }
+  main.wrap { padding-top: 20px; padding-bottom: 60px; }
   .head { display: flex; flex-wrap: wrap; gap: 8px 16px; align-items: center; margin-bottom: 14px; }
   .head p { margin: 0; color: var(--dim); flex: 1 1 320px; font-size: 14px; }
   .btns { display: flex; flex-wrap: wrap; gap: 8px; }
@@ -1313,7 +1349,60 @@ const ADMIN_HTML = `<!DOCTYPE html>
 
   #msg { position: fixed; left: 50%; bottom: 28px; transform: translateX(-50%); background: var(--fg); color: var(--bg); padding: 9px 18px; border-radius: 8px; font-size: 14px; max-width: calc(100vw - 40px); border: 0; margin: 0; inset-block-start: auto; }
 
+  .seg { display: inline-flex; border: 1px solid var(--line-strong); border-radius: 8px; padding: 2px; background: var(--sunk); }
+  .seg button { border: 0; background: none; border-radius: 6px; padding: 4px 13px; font-size: 14px; color: var(--dim); cursor: pointer; white-space: nowrap; }
+  .seg button:hover { color: var(--fg); }
+  .seg button[aria-pressed=true] { background: var(--panel); color: var(--fg); font-weight: 600; box-shadow: 0 0 0 1px var(--line-strong); }
+
+  .tiles { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 16px; margin-bottom: 20px; }
+  .tile { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 14px 18px; display: grid; gap: 2px; }
+  .tile span, .tile small { color: var(--dim); font-size: 13px; }
+  .tile small.err { color: var(--bad); }
+  .tile b { font-size: 27px; line-height: 1.25; font-weight: 650; }
+  .filters { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 14px; margin-bottom: 12px; }
+  .filters .hint { margin: 0; }
+  .charthead { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 8px; margin-bottom: 14px; }
+  .charthead h2 { margin: 0; }
+  .plot { position: relative; min-height: 240px; }
+  .plot svg { display: block; width: 100%; border-radius: 4px; }
+  .plot text { fill: var(--dim); font-size: 12px; font-variant-numeric: tabular-nums; }
+  .plot .grid { stroke: var(--line); } .plot .base { stroke: var(--line-strong); }
+  .plot .col { transition: opacity .12s; } .plot .col.dim { opacity: .35; }
+  .tip { position: absolute; top: 6px; pointer-events: none; background: var(--panel); border: 1px solid var(--line-strong); border-radius: 8px; padding: 8px 12px; font-size: 13px; box-shadow: 0 4px 14px rgb(0 0 0 / .14); white-space: nowrap; }
+  .tip > div { display: flex; align-items: center; gap: 7px; }
+  .tip .tiphead { justify-content: space-between; gap: 18px; color: var(--dim); }
+  .tip b { color: var(--fg); font-weight: 600; } .tip span { color: var(--dim); }
+  .tip i { width: 12px; height: 3px; border-radius: 2px; }
+  .legend { list-style: none; display: flex; flex-wrap: wrap; gap: 4px 18px; margin: 10px 0 0; padding: 0; font-size: 13px; color: var(--dim); }
+  .legend li { display: flex; align-items: center; gap: 6px; }
+  .legend i { width: 10px; height: 10px; border-radius: 3px; }
+  .data { margin-top: 12px; font-size: 14px; } .data summary { color: var(--dim); cursor: pointer; width: max-content; font-size: 13px; }
+  .scroll { overflow: auto; max-height: 320px; margin-top: 8px; }
+  .use.wide { max-width: none; } .use.wide th, .use.wide td { white-space: nowrap; }
+  .two { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 0 16px; }
+  .rank { list-style: none; margin: 0; padding: 0; display: grid; gap: 9px; font-size: 14px; }
+  .rank li { display: grid; grid-template-columns: minmax(0, 92px) minmax(0, 1fr) 68px; gap: 10px; align-items: center; }
+  .rank .nm { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .rank .val { text-align: right; font-variant-numeric: tabular-nums; white-space: nowrap; }
+  .rank i { display: block; height: 14px; min-width: 2px; border-radius: 0 4px 4px 0; background: var(--s1); }
+  .boxes { display: grid; grid-template-columns: repeat(auto-fill, minmax(230px, 1fr)); gap: 12px; }
+  .box { border: 1px solid var(--line); border-radius: 8px; padding: 12px 14px; min-width: 0; }
+  .boxtop { display: flex; justify-content: space-between; gap: 10px; } .boxtop b { font-weight: 600; min-width: 0; overflow-wrap: anywhere; }
+  .spark { display: flex; align-items: flex-end; gap: 2px; height: 40px; margin: 10px 0 2px; border-bottom: 1px solid var(--line-strong); }
+  .spark i { flex: 1; background: var(--s1); border-radius: 2px 2px 0 0; }
+  .box .hint { margin-top: 3px; }
+  .todo { list-style: none; margin: 0; padding: 0; display: grid; gap: 8px; }
+  .todo li { display: flex; justify-content: space-between; align-items: baseline; gap: 14px; }
+  .todo .tag { white-space: normal; align-items: baseline; }
+  details.pick { margin-bottom: 16px; } details.pick summary { cursor: pointer; font-size: 14px; } details.pick .checks { margin-top: 10px; }
+  details.pick .link { margin-top: 8px; }
+  a.link { text-decoration: none; }
+  footer { color: var(--dim); font-size: 13px; margin-top: 28px; display: flex; flex-wrap: wrap; gap: 4px 14px; }
+  footer .link { font-size: 13px; }
+
+  @media (max-width: 760px) { .tiles { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; } .two { grid-template-columns: minmax(0, 1fr); } }
   @media (max-width: 640px) {
+    .tile { padding: 12px 14px; } .tile b { font-size: 22px; } .panel { padding: 16px 14px; }
     .wrap { padding: 0 14px; }
     .open { grid-template-columns: minmax(0, 1fr) auto; padding-left: 14px; }
     .what { grid-column: 1 / -1; grid-row: 2; }
@@ -1327,16 +1416,21 @@ const ADMIN_HTML = `<!DOCTYPE html>
 <body>
 <header>
   <div class="wrap">
-    <div class="top"><h1>easyxray 管理</h1><span class="sum" id="sum"></span></div>
-    <nav role="tablist" id="tabs"></nav>
+    <div class="top"><h1>easyxray 管理</h1><span class="sum" id="sum"></span><div class="seg" id="modes" role="group" aria-label="页面"></div></div>
   </div>
 </header>
-<main class="wrap" id="view" role="tabpanel"></main>
+<main class="wrap">
+  <nav role="tablist" id="tabs" hidden></nav>
+  <div id="view"></div>
+  <footer id="foot"></footer>
+</main>
 <dialog id="dlg"></dialog>
 <div id="msg" popover="manual" role="status"></div>
 <script>
 let S = null;
-let tab = location.hash.slice(1);
+let U = null; // 看板的每天用量
+let tab = location.hash.slice(1) || 'board'; // board 是看板，其他是管理里的标签
+let manage = 'users'; // 管理里上次打开的标签
 const opened = new Set(); // 展开的条目，重新渲染后保持
 const previews = {}; // 已经查看过的节点列表
 const $ = (id) => document.getElementById(id);
@@ -1378,7 +1472,8 @@ async function call(action, body) {
   return data;
 }
 async function load() {
-  S = await (await fetch('/admin/api/state')).json();
+  const get = async (x) => (await fetch('/admin/api/' + x)).json();
+  [S, U] = await Promise.all([get('state'), get('usage')]);
   render();
 }
 // 执行一个操作，成功后刷新页面并提示，失败时提示原因
@@ -1446,10 +1541,9 @@ function field(label, input, hint) {
   input.id = 'f-' + (field.n = (field.n || 0) + 1);
   return el('div', { class: 'field' }, el('label', { for: input.id }, label), input, hint ? el('div', { class: 'hint' }, hint) : null);
 }
-// items：[值, 文字, 固定勾选]
 function checks(label, items, selected, group, hint) {
-  return el('fieldset', {}, el('legend', {}, label),
-    items.length ? el('div', { class: 'checks' }, items.map(([id, title, fixed]) => el('label', {}, el('input', { type: 'checkbox', value: id, 'data-group': group, checked: fixed || !selected || selected.includes(id), disabled: Boolean(fixed) }), title))) : null,
+  return el('fieldset', {}, label ? el('legend', {}, label) : null,
+    items.length ? el('div', { class: 'checks' }, items.map(([id, title]) => el('label', {}, el('input', { type: 'checkbox', value: id, 'data-group': group, checked: !selected || selected.includes(id) }), title))) : null,
     hint ? el('div', { class: 'hint' }, hint) : null);
 }
 // 勾选的值；全部勾选且 all 为真时返回 null（以后新加的也包含）
@@ -1520,20 +1614,34 @@ const TABS = [
   ['notify', '掉线通知', () => null, viewNotify],
 ];
 
+function go(id) {
+  tab = id;
+  history.replaceState(null, '', '#' + id);
+  render();
+  scrollTo(0, 0);
+}
+
 function render() {
   const tabs = TABS.filter((t) => t[0] !== 'subs' || S.subs.length); // 共用订阅只保留已有的，没有时不显示
-  if (!tabs.some((t) => t[0] === tab)) tab = S.servers.length === 0 ? 'servers' : 'users';
+  const board = tab === 'board';
+  if (!board) {
+    if (!tabs.some((t) => t[0] === tab)) tab = S.servers.length === 0 ? 'servers' : 'users';
+    manage = tab;
+  }
   const bad = S.servers.filter((s) => serverState(s)[0] === 'bad').length;
   $('sum').textContent = S.servers.length === 0 ? '' : bad ? bad + ' 台服务器有问题' : S.servers.length + ' 台服务器';
   $('sum').className = 'sum' + (bad ? ' err' : '');
+  $('modes').replaceChildren(...[['board', '看板'], [board ? manage : tab, '管理']].map(([id, title]) => el('button', { type: 'button', 'aria-pressed': String((id === 'board') === board), onclick: () => go(id) }, title)));
+  $('tabs').hidden = board;
   $('tabs').replaceChildren(...tabs.map(([id, title, count]) => el('button', {
-    type: 'button', role: 'tab', 'aria-selected': String(id === tab),
-    onclick: () => { tab = id; history.replaceState(null, '', '#' + id); render(); },
+    type: 'button', role: 'tab', 'aria-selected': String(id === tab), onclick: () => go(id),
   }, title, count() === null ? null : el('span', { class: 'n' + (id === 'servers' && bad ? ' alert' : '') }, count()))));
+  $('foot').replaceChildren(el('span', {}, '管理页面 ' + S.worker), S.workerNew ? el('span', {}, '有新版本 ' + S.workerLatest + '，', updateLink()) : S.workerLatest ? el('span', {}, '已是最新版本') : '',
+    btn2('检查更新', () => act('check-latest', {}).then((r) => r && toast(S.workerNew ? '管理页面有新版本 ' + S.workerLatest : '管理页面已是最新版本'))));
   // 正在通知页填写时不重画，以免丢掉输入
   if (tab === 'notify' && $('view').dataset.tab === 'notify' && $('view').contains(document.activeElement)) return;
   $('view').dataset.tab = tab;
-  $('view').replaceChildren(...TABS.find((t) => t[0] === tab)[3]());
+  $('view').replaceChildren(...(board ? viewBoard() : TABS.find((t) => t[0] === tab)[3]()).filter(Boolean));
 }
 
 function head(text, ...buttons) { return el('div', { class: 'head' }, el('p', {}, text), el('div', { class: 'btns' }, buttons)); }
@@ -1568,11 +1676,209 @@ function subFacts(token, id) {
   return [['通用订阅', copyLine(base)], ['mihomo', copyLine(base + '/mihomo')], ['节点', nodeLine(id)]];
 }
 
+// ---------- 看板 ----------
+// 只看不改。用量来自 /admin/api/usage：days 是日期，servers 和 users 是 { id: 每天的用量 }
+
+let range = Number(localStorage.getItem('range')) || 0; // 看最近几天，0 为还没选过
+let by = localStorage.getItem('by') === 'users' ? 'users' : 'servers';
+let tableOpen = false;
+const SHARED = '_shared';
+const add = (list) => list.reduce((n, x) => n + x, 0);
+const userName = (id) => (id === SHARED ? '共用账户' : (S.users.find((u) => u.id === id) || { name: '已删除' }).name);
+const nameOf = (kind, id) => (kind === 'users' ? userName(id) : serverName(id));
+const shortDay = (d) => Number(d.slice(5, 7)) + '/' + Number(d.slice(8));
+
+// 图例和颜色：颜色跟着服务器或用户走，换时间范围时不变。超过 8 个时，用量最少的合并为「其他」
+function series(kind) {
+  const order = (kind === 'users' ? S.users : S.servers).map((x) => x.id);
+  const ids = Object.keys(U[kind]).sort((a, b) => (order.indexOf(a) + 1 || 999) - (order.indexOf(b) + 1 || 999));
+  const all = [...order, ...ids.filter((id) => !order.includes(id))];
+  const slots = all.length <= 8 ? all : ids; // 放得下时，还没有用量的也占一个颜色
+  const top = ids.length <= 8 ? ids : [...ids].sort((a, b) => add(U[kind][b]) - add(U[kind][a])).slice(0, 7);
+  const shown = slots.filter((id) => !ids.includes(id) || top.includes(id));
+  const list = ids.filter((id) => top.includes(id)).map((id) => ({ name: nameOf(kind, id), color: 'var(--s' + (shown.indexOf(id) + 1) + ')', data: U[kind][id].slice(-range) }));
+  const rest = ids.filter((id) => !top.includes(id));
+  if (rest.length) list.push({ name: '其他 ' + rest.length + ' 个', color: 'var(--s0)', data: U.days.slice(-range).map((_, i) => add(rest.map((id) => U[kind][id].slice(-range)[i]))) });
+  return list;
+}
+
+function viewBoard() {
+  if (S.servers.length === 0) return [empty('还没有服务器', '接入服务器后，这里显示状态和用量。', btn('去添加服务器', () => go('servers'), 'main'))];
+  const first = U.days.findIndex((_, i) => Object.values(U.servers).some((v) => v[i] > 0));
+  const days = first < 0 ? 0 : U.days.length - first; // 有统计的天数
+  if (!range) range = days > 10 ? 30 : 7;
+  const sum = (from, to) => add(Object.values(U.servers).map((v) => add(v.slice(from, to))));
+  const n = U.days.length;
+  const month = U.days[n - 1].slice(0, 7);
+  const m0 = U.days.findIndex((d) => d.startsWith(month));
+  const last = U.days[m0 - 1].slice(0, 7);
+  const bad = S.servers.filter((s) => serverState(s)[0] === 'bad').length;
+  const off = S.servers.filter((s) => serverState(s)[1] === '未接入').length;
+  const live = S.users.filter((u) => u.active);
+  const used = S.users.filter((u) => u.usage.today > 0).length;
+  const tile = (label, value, note, cls) => el('div', { class: 'tile' }, el('span', {}, label), el('b', {}, value), el('small', { class: cls || '' }, note));
+  return [
+    notices(),
+    el('div', { class: 'tiles' },
+      tile('服务器', (S.servers.length - bad - off) + ' / ' + S.servers.length, bad ? bad + ' 台有问题' : off ? off + ' 台未接入' : '全部正常', bad ? 'err' : ''),
+      tile('今天用量', size(sum(n - 1, n)), '昨天 ' + size(sum(n - 2, n - 1))),
+      tile('本月用量', size(sum(m0, n)), '上月 ' + size(sum(U.days.findIndex((d) => d.startsWith(last)), m0))),
+      tile('今天使用过的用户', used + ' / ' + S.users.length, live.length === S.users.length ? '全部有效' : (S.users.length - live.length) + ' 个已停用或到期')),
+    el('div', { class: 'filters' },
+      choice('时间', [[7, '7 天'], [30, '30 天'], [90, '90 天']], range, (v) => { range = v; localStorage.setItem('range', v); render(); }),
+      el('span', { class: 'hint' }, days ? '用量是上传加下载，按北京时间统计' + (days < range ? '，从 ' + shortDay(U.days[first]) + ' 开始' : '') : '还没有用量')),
+    usageChart(),
+    el('div', { class: 'two' }, rank('用户用量', 'users'), rank('服务器用量', 'servers')),
+    el('section', { class: 'panel' }, el('h2', {}, '服务器状态'), el('div', { class: 'boxes' }, S.servers.map(serverBox))),
+  ];
+}
+
+// 一组单选按钮
+function choice(label, items, value, pick) {
+  return el('div', { class: 'seg', role: 'group', 'aria-label': label }, items.map(([v, t]) => el('button', { type: 'button', 'aria-pressed': String(v === value), onclick: () => pick(v) }, t)));
+}
+
+// 需要处理的事，没有时不显示
+function notices() {
+  const list = [];
+  const line = (kind, text, to, label) => list.push(el('li', {}, tag(kind, text), btn2(label || '查看', () => go(to))));
+  for (const s of S.servers) {
+    const [kind, t] = serverState(s);
+    if (kind === 'bad') line('bad', s.name + '：' + (S.monitor[s.id] ? S.monitor[s.id].reason + '，' + ago(S.monitor[s.id].since) + '开始' : t), 'servers');
+  }
+  for (const u of S.users) {
+    const left = daysLeft(u);
+    if (u.enabled && left !== null && left <= 7) line('warn', u.name + (left < 0 ? ' 已到期' : left === 0 ? ' 今天到期' : ' 还有 ' + left + ' 天到期'), 'users');
+  }
+  const old = S.servers.filter((s) => S.agents[s.id] && S.agents[s.id].outdated).length;
+  if (old) line('warn', old + ' 台服务器可以升级到 easyxray ' + S.latest, 'servers');
+  if (S.workerNew) list.push(el('li', {}, tag('warn', '管理页面有新版本 ' + S.workerLatest), updateLink()));
+  return list.length ? el('section', { class: 'panel' }, el('h2', {}, '需要处理'), el('ul', { class: 'todo' }, list)) : null;
+}
+const btn2 = (label, onclick) => el('button', { type: 'button', class: 'link', onclick }, label);
+const updateLink = () => el('a', { class: 'link', href: 'https://github.com/driftray/easyxray/blob/main/extras/worker/README.md#更新-worker', target: '_blank', rel: 'noopener' }, '更新方法');
+
+// 用量排行，横条长度按最大的一个换算
+function rank(title, kind) {
+  const rows = Object.entries(U[kind]).map(([id, v]) => [nameOf(kind, id), add(v.slice(-range))]).filter((r) => r[1] > 0).sort((a, b) => b[1] - a[1]);
+  const top = rows.slice(0, 8);
+  const rest = rows.slice(8);
+  if (rest.length) top.push(['其他 ' + rest.length + ' 个', add(rest.map((r) => r[1]))]);
+  const max = Math.max(...top.map((r) => r[1]), 1);
+  return el('section', { class: 'panel' }, el('h2', {}, title),
+    top.length ? el('ol', { class: 'rank' }, top.map(([name, v]) => el('li', {}, el('span', { class: 'nm', title: name }, name), el('span', { class: 'track' }, el('i', { style: 'width:' + (v / max * 100).toFixed(1) + '%' })), el('span', { class: 'val' }, size(v))))) : el('p', { class: 'hint' }, '这段时间没有用量'));
+}
+
+function serverBox(s) {
+  const a = S.agents[s.id];
+  const v = (U.servers[s.id] || U.days.map(() => 0)).slice(-14);
+  const max = Math.max(...v, 1);
+  return el('div', { class: 'box' },
+    el('div', { class: 'boxtop' }, el('b', {}, s.name), tag(...serverState(s))),
+    el('div', { class: 'spark', role: 'img', 'aria-label': '最近 14 天用量，今天 ' + size(v[13]) }, v.map((x, i) => el('i', { title: shortDay(U.days[U.days.length - 14 + i]) + '：' + size(x), style: 'height:' + (x ? Math.max(x / max * 100, 6) : 0).toFixed(0) + '%' }))),
+    el('div', { class: 'hint' }, '今天 ' + size(v[13])),
+    a && a.joined ? el('div', { class: 'hint' }, a.reported.length + ' 个用户 · ' + ago(a.lastSeen) + '同步') : null);
+}
+
+function usageChart() {
+  const list = series(by);
+  const days = U.days.slice(-range);
+  const svg = svgEl('svg', { tabindex: 0, role: 'img', 'aria-label': '每天用量柱状图，用左右方向键查看每一天' });
+  const tip = el('div', { class: 'tip', hidden: true });
+  const plot = el('div', { class: 'plot' }, svg, tip);
+  new ResizeObserver(() => drawChart(svg, tip, list, days)).observe(plot);
+  const table = el('details', { class: 'data', open: tableOpen }, el('summary', {}, '数据表'), el('div', { class: 'scroll' }, el('table', { class: 'use wide' },
+    el('tr', {}, ['日期', ...list.map((x) => x.name), '合计'].map((t) => el('th', { scope: 'col' }, t))),
+    days.map((d, i) => [d, ...list.map((x) => size(x.data[i])), size(add(list.map((x) => x.data[i])))]).reverse().map((r) => el('tr', {}, r.map((x) => el('td', {}, x)))))));
+  table.addEventListener('toggle', () => { tableOpen = table.open; });
+  return el('section', { class: 'panel' },
+    el('div', { class: 'charthead' }, el('h2', {}, '每天用量'), choice('分组', [['servers', '按服务器'], ['users', '按用户']], by, (v) => { by = v; localStorage.setItem('by', v); render(); })),
+    plot,
+    el('ul', { class: 'legend' }, list.map((x) => el('li', {}, el('i', { style: 'background:' + x.color }), x.name))),
+    table);
+}
+
+function svgEl(name, attrs) {
+  const e = document.createElementNS('http://www.w3.org/2000/svg', name);
+  for (const [k, v] of Object.entries(attrs)) e.setAttribute(k, v);
+  return e;
+}
+
+// 坐标轴的整数刻度：1、2、5 乘以 10 的倍数，单位按 1024 换算
+function axis(max) {
+  const units = ['B', 'KB', 'MB', 'GB', 'TB'];
+  let i = 0;
+  while (max / 1024 ** i >= 1000 && i < 4) i++;
+  if (i < 2) i = 2; // 用量很少时也从 MB 开始
+  const unit = 1024 ** i;
+  const raw = Math.max(max / unit, 0.01) / 4;
+  const p = 10 ** Math.floor(Math.log10(raw));
+  const step = [1, 2, 5, 10].map((x) => x * p).find((x) => x >= raw);
+  const count = Math.max(1, Math.ceil(max / unit / step - 1e-9));
+  return Array.from({ length: count + 1 }, (_, k) => ({ value: k * step * unit, label: k ? Number((k * step).toFixed(3)) + ' ' + units[i] : '0' }));
+}
+
+function drawChart(svg, tip, list, days) {
+  const W = svg.parentNode.clientWidth;
+  if (!W) return;
+  const H = 240, left = 62, top = 10, bottom = 26;
+  const totals = days.map((_, i) => add(list.map((x) => x.data[i])));
+  const ticks = axis(Math.max(...totals));
+  const max = ticks[ticks.length - 1].value;
+  const y = (v) => top + (H - top - bottom) * (1 - v / max);
+  const band = (W - left) / days.length;
+  const w = Math.max(2, Math.min(24, band * 0.7));
+  svg.setAttribute('viewBox', '0 0 ' + W + ' ' + H);
+  svg.style.height = H + 'px';
+  const label = (x, yy, t, anchor) => { const e = svgEl('text', { x, y: yy, 'text-anchor': anchor }); e.textContent = t; return e; };
+  const out = [];
+  for (const t of ticks) out.push(svgEl('line', { x1: left, x2: W, y1: y(t.value), y2: y(t.value), class: t.value ? 'grid' : 'base' }), label(left - 8, y(t.value) + 4, t.label, 'end'));
+  const every = Math.ceil(days.length / Math.max(2, Math.floor((W - left) / 56)));
+  const groups = days.map((d, i) => {
+    const g = svgEl('g', { class: 'col' });
+    const x = left + band * i + (band - w) / 2;
+    const parts = list.map((s) => ({ v: s.data[i], color: s.color })).filter((p) => p.v > 0);
+    let sum = 0;
+    parts.forEach((p, k) => {
+      const y1 = y(sum);
+      sum += p.v;
+      const isTop = k === parts.length - 1;
+      const y0 = Math.min(y(sum) + (isTop ? 0 : 2), y1 - (isTop ? 1 : 0)); // 段与段之间留 2px
+      if (y1 - y0 <= 0) return;
+      const r = isTop ? Math.min(4, w / 2, y1 - y0) : 0;
+      g.append(svgEl('path', { d: 'M' + x + ' ' + y1 + 'V' + (y0 + r) + 'q0 ' + -r + ' ' + r + ' ' + -r + 'h' + (w - 2 * r) + 'q' + r + ' 0 ' + r + ' ' + r + 'V' + y1 + 'z', style: 'fill:' + p.color }));
+    });
+    if ((days.length - 1 - i) % every === 0) out.push(label(Math.min(left + band * (i + 0.5), W - 16), H - 8, shortDay(d), 'middle'));
+    return g;
+  });
+  svg.replaceChildren(...out, ...groups);
+  let now = -1;
+  const show = (i) => {
+    now = Math.max(0, Math.min(days.length - 1, i));
+    groups.forEach((g, k) => g.classList.toggle('dim', k !== now));
+    const rows = list.filter((s) => s.data[now] > 0).sort((a, b) => b.data[now] - a.data[now]);
+    tip.replaceChildren(el('div', { class: 'tiphead' }, days[now], el('b', {}, size(totals[now]))), ...(rows.length > 1 ? rows.map((s) => el('div', {}, el('i', { style: 'background:' + s.color }), el('b', {}, size(s.data[now])), el('span', {}, s.name))) : rows.map((s) => el('div', {}, el('i', { style: 'background:' + s.color }), el('span', {}, s.name)))));
+    tip.hidden = false;
+    const c = left + band * (now + 0.5);
+    tip.style.left = Math.max(0, Math.min(W - tip.offsetWidth, c > W / 2 ? c - tip.offsetWidth - 16 : c + 16)) + 'px';
+  };
+  const hide = () => { now = -1; tip.hidden = true; groups.forEach((g) => g.classList.remove('dim')); };
+  svg.onpointermove = (e) => { const x = e.clientX - svg.getBoundingClientRect().left; if (x < left) hide(); else show(Math.floor((x - left) / band)); };
+  svg.onpointerleave = hide;
+  svg.onblur = hide;
+  svg.onkeydown = (e) => {
+    const d = { ArrowLeft: -1, ArrowRight: 1 }[e.key];
+    if (!d) return;
+    e.preventDefault();
+    show(now < 0 ? days.length - 1 : now + d);
+  };
+}
+
 // ---------- 用户 ----------
 
 function viewUsers() {
   const joined = S.servers.some((s) => S.agents[s.id] && S.agents[s.id].joined);
-  if (!joined) return [empty('先接入一台服务器', '接入后，在这里添加的用户会自动建到服务器上。', btn('去接入服务器', () => { tab = 'servers'; render(); }, 'main'))];
+  if (!joined) return [empty('先接入一台服务器', '接入后，在这里添加的用户会自动建到服务器上。', btn('去接入服务器', () => go('servers'), 'main'))];
   const add = btn('添加用户', () => userDialog(null), 'main');
   if (S.users.length === 0) return [empty('还没有用户', '添加后，选中的服务器会自动建好这个用户。', add)];
   return [
@@ -1694,6 +2000,23 @@ function viewServers() {
   ];
 }
 
+// 这台服务器上的用户。选了「全部服务器」的自动包含，其他的收起来，需要时再展开选择
+function pickUsers(s) {
+  const all = S.users.filter((u) => u.all).length;
+  const rest = S.users.filter((u) => !u.all);
+  const line = all ? el('p', {}, (s ? '包含 ' : '将自动加入 ') + all + ' 个选了「全部服务器」的用户。') : null;
+  if (rest.length === 0) return line;
+  const on = s ? rest.filter((u) => u.servers.includes(s.id)).map((u) => u.id) : [];
+  const title = el('summary');
+  const list = checks('', rest.map((u) => [u.id, u.name]), on, 'u', s ? '取消勾选会从这台服务器上删除这个用户' : '');
+  const boxes = [...list.querySelectorAll('input')];
+  const count = () => { title.textContent = (all ? '另外 ' : '') + rest.length + ' 个用户需要手动选择，已选 ' + boxes.filter((b) => b.checked).length + ' 个'; };
+  list.addEventListener('change', count);
+  count();
+  list.append(btn2('全选', () => { for (const b of boxes) b.checked = true; count(); }));
+  return [line, el('details', { class: 'pick' }, title, list)];
+}
+
 function serverDialog(s) {
   const name = el('input', { type: 'text', placeholder: '日本', value: s ? s.name : '', autocomplete: 'off' });
   // 早期版本添加的服务器，还有共用订阅时可以修改共用节点的地址
@@ -1701,10 +2024,9 @@ function serverDialog(s) {
   dialog(s ? '修改服务器' : '添加服务器', [
     field('名称', name, '显示在节点名里，例如「日本_Hysteria2」'),
     url ? field('共用节点的 JSON 订阅地址', url, '用于共用订阅') : null,
-    S.users.length ? checks('用户', S.users.map((u) => [u.id, u.name, u.all]), S.users.filter((u) => u.all || (s && u.servers.includes(s.id))).map((u) => u.id), 'u',
-      (S.users.some((u) => u.all) ? '选了「全部服务器」的用户固定包含。' : '') + (s ? '取消勾选会从这台服务器上删除这个用户' : '')) : null,
+    pickUsers(s),
   ], s ? '保存' : '添加', async (form) => {
-    const r = await call(s ? 'server-update' : 'server-add', { id: s ? s.id : undefined, name: name.value, url: url ? url.value.trim() : undefined, users: S.users.length ? picked(form, 'u') : undefined });
+    const r = await call(s ? 'server-update' : 'server-add', { id: s ? s.id : undefined, name: name.value, url: url ? url.value.trim() : undefined, users: picked(form, 'u') });
     if (url) await call('server-refresh', { id: s.id });
     await then(Promise.resolve(), s ? '已保存' : '已添加', Boolean(s));
     if (!s) setTimeout(() => joinDialog(S.servers.find((x) => x.id === r.id)));
@@ -1832,7 +2154,9 @@ function viewNotify() {
   ].filter(Boolean);
 }
 
-addEventListener('hashchange', () => { tab = location.hash.slice(1); render(); });
+addEventListener('hashchange', () => { tab = location.hash.slice(1) || 'board'; render(); });
+// 看板打开时每分钟更新一次
+setInterval(() => { if (S && tab === 'board' && !document.hidden) load().catch(() => {}); }, 60000);
 load().then(() => { if (upgrading()) watch(); }).catch(() => { $('view').replaceChildren(empty('没有读到数据', '请刷新页面重试。')); });
 </script>
 </body>

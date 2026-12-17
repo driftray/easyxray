@@ -51,6 +51,7 @@ let fetches = 0;
 const sent = []; // 发出的 Telegram 消息
 let telegramDown = false;
 let latestRelease = '1.0.0';
+let latestWorker = '';
 let accessJwks = [];
 let certFetches = 0;
 globalThis.fetch = async (url, opts) => {
@@ -62,6 +63,7 @@ globalThis.fetch = async (url, opts) => {
     sent.push(JSON.parse(opts.body));
     return Response.json({ ok: true, result: {} });
   }
+  if (u.startsWith('https://raw.githubusercontent.com/')) return latestWorker ? new Response(latestWorker) : new Response('404: Not Found', { status: 404 });
   if (u.startsWith('https://github.com/')) return new Response(null, { status: 302, headers: { Location: 'https://github.com/driftray/easyxray/releases/tag/v' + latestRelease } });
   if (u === 'https://team.cloudflareaccess.com/cdn-cgi/access/certs') {
     certFetches++;
@@ -629,6 +631,42 @@ console.log('全部服务器与添加服务器时选择用户');
   check('改为「全部服务器」后包含每一台', (await u('carol')).all && (await u('carol')).servers.length === 3);
   await apost('server-del', { id: s3 });
   check('删除服务器后不再包含它', (await u('carol')).servers.length === 2);
+}
+
+console.log('看板与页面版本');
+{
+  const benv = { DB: new MemD1(), ADMIN_PASSWORD: 'pw', TEST_CONNECT };
+  const A = { Authorization: 'Basic ' + btoa('admin:pw') };
+  const get = async (p) => (await worker.fetch(new Request(ORIGIN + '/admin/api/' + p, { headers: A }), benv, ctx)).json();
+  const check_ = () => worker.fetch(new Request(ORIGIN + '/admin/api/check-latest', { method: 'POST', headers: { ...A, 'X-Requested-With': 'easyxray' }, body: '{}' }), benv, ctx);
+  const s0 = await get('state');
+  check('VERSION 文件和代码里的版本一致', readFileSync(new URL('./VERSION', import.meta.url), 'utf8').trim() === s0.worker && /^\d+\.\d+\.\d+$/.test(s0.worker));
+  check('还没查到最新版本时不提示', s0.workerLatest === '' && !s0.workerNew);
+  await check_();
+  check('查询失败时不保存', (await get('state')).workerLatest === '' && (await get('state')).latest !== '');
+  latestWorker = s0.worker + '\n';
+  await check_();
+  check('版本相同时不提示', (await get('state')).workerLatest === s0.worker && !(await get('state')).workerNew);
+  latestWorker = '99.0.0\n';
+  await check_();
+  check('有新版本时提示', (await get('state')).workerNew && (await get('state')).workerLatest === '99.0.0');
+  latestWorker = '<script>';
+  await check_();
+  check('内容不是版本号时忽略', (await get('state')).workerLatest === '99.0.0');
+  const day = (n) => new Date(Date.now() + 8 * 36e5 - n * 864e5).toISOString().slice(0, 10);
+  const put = (d, u, s, up, down) => benv.DB.sql.prepare('INSERT INTO usage_daily VALUES (?, ?, ?, ?, ?)').run(d, u, s, up, down);
+  put(day(0), 'u1', 's1', 1, 2);
+  put(day(0), 'u2', 's1', 10, 0);
+  put(day(0), 'u1', 's2', 100, 0);
+  put(day(3), '_shared', 's2', 0, 7);
+  put(day(89), 'u1', 's1', 5, 0);
+  put(day(90), 'u1', 's1', 9999, 0);
+  const g = await get('usage');
+  check('用量覆盖最近 90 天，最后一天是今天（北京时间）', g.days.length === 90 && g.days[89] === day(0) && g.days[0] === day(89));
+  check('按服务器合计', g.servers.s1[89] === 13 && g.servers.s2[89] === 100 && g.servers.s2[86] === 7 && g.servers.s1[0] === 5);
+  check('按用户合计，包含共用账户', g.users.u1[89] === 103 && g.users.u2[89] === 10 && g.users._shared[86] === 7);
+  check('超出范围的不包含，没有用量的是 0', g.users.u1.reduce((a, b) => a + b, 0) === 108 && g.users.u1[50] === 0);
+  check('用量接口需要登录', (await worker.fetch(new Request(ORIGIN + '/admin/api/usage'), benv, ctx)).status === 401);
 }
 
 console.log('Cloudflare Access 登录');
