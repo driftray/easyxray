@@ -2,7 +2,7 @@
 
 通过管理页面集中管理一台或多台 easyxray 服务器，支持用户管理、用量统计、到期日、掉线通知、在线升级和多服务器合并订阅。
 
-- 管理页面：`https://你的域名/admin`，使用 Cloudflare 账号登录
+- 管理页面：`https://你的域名/admin`
 - 订阅地址：`https://你的域名/s/令牌`（通用订阅）和 `https://你的域名/s/令牌/mihomo`（mihomo 订阅）。每个用户有独立的订阅地址，可以分别限定协议和服务器
 - 节点名称为「服务器名_协议」，mihomo 订阅里可以选「自动选择」（延迟最低的节点，默认）、「故障切换」（按服务器顺序使用第一个可用的节点）、「服务器名_自动选择」（仅在该服务器内选择），也可以手动选择节点
 
@@ -24,23 +24,7 @@ Worker 只提供订阅和管理页面，不经过上网流量。
 3. **绑定 D1**：进入这个 Worker → 设置 → 绑定 → 添加 → D1 数据库，变量名称填 `DB`，选择第 1 步创建的数据库。数据表会自动创建。
 4. **绑定域名**：设置 → 域和路由 → 添加 → 自定义域，填 `sub.example.com`，并关闭 `workers.dev` 和预览 URL。
 5. **定时任务**：设置 → 触发事件 → Cron 触发器，填 `*/5 * * * *`。用于到期停用、掉线检查、检查新版本和重新通知未同步的服务器。
-6. **设置登录**：见下一节。完成前管理页面无法打开。
-
-## 用 Cloudflare 账号登录
-
-用 Cloudflare Access 保护管理页面，只有指定的 Cloudflare 账号能打开。
-
-1. **登录方式**：Zero Trust → 集成（Integrations）→ 身份提供商（Identity providers）。列表里没有 Cloudflare 时，点「添加新的身份提供商」，选择 Cloudflare，开启「仅限账户成员」（Restrict to account members）并保存。
-2. **添加应用**：Zero Trust → Access 控制（Access controls）→ 应用程序（Applications）→ 创建新应用程序，类型选「自托管和专用」（Self-hosted and private），添加公共主机名：域名填 `sub.example.com`，路径填 `admin`。登录方式只选 Cloudflare。
-3. **策略**：操作选「允许」，包含条件选「电子邮件」，填自己的 Cloudflare 账号邮箱。
-4. **设置变量**：在 Worker 的「变量和机密」中添加两个文本变量，然后部署：
-   - `ACCESS_TEAM`：团队域名，例如 `example.cloudflareaccess.com`
-   - `ACCESS_AUD`：这个应用的「应用程序受众（AUD）标记」
-
-- 只保护 `admin` 路径。`/s/`（订阅）和 `/agent/`（服务器同步）要保持公开，否则客户端和服务器无法使用。
-- Worker 会验证每个请求的 Access 登录凭证。Access 应用被删除或配置错误时，管理页面拒绝访问。
-- 列表里没有 Cloudflare 时，登录方式可以改选「一次性 PIN」（One-time PIN）：登录时输入策略里允许的邮箱，再填写邮件中的验证码。其他步骤相同。
-- 不使用 Access 时，可以改用密码登录：不设置上面两个变量，添加机密 `ADMIN_PASSWORD`，值填足够长的随机密码，登录时用户名可任意填写。
+6. **设置管理密码**：设置 → 变量和机密 → 添加，类型选「机密」（Secret），名称填 `ADMIN_PASSWORD`，值填足够长的随机密码。登录 `https://sub.example.com/admin` 时，用户名可任意填写。
 
 ## 使用
 
@@ -103,6 +87,22 @@ ezx worker upgrade off     # 重新允许：ezx worker upgrade on
 - 检查从 Cloudflare 的网络发出，不能发现服务器在国内被墙
 - 只检查端口能否连接，不检查节点能否使用
 
+## 用 Cloudflare Access 登录（可选）
+
+用 Cloudflare Access 保护管理页面，只有指定的账号能打开，不再使用管理密码。需要开通 Zero Trust，选择免费计划也要填写付款方式。
+
+1. **登录方式**：Zero Trust → 集成（Integrations）→ 身份提供商（Identity providers）。列表里没有 Cloudflare 时，点「添加新的身份提供商」，选择 Cloudflare，开启「仅限账户成员」（Restrict to account members）并保存。
+2. **添加应用**：Zero Trust → Access 控制（Access controls）→ 应用程序（Applications）→ 创建新应用程序，类型选「自托管和专用」（Self-hosted and private），添加公共主机名：域名填 `sub.example.com`，路径填 `admin`。登录方式只选 Cloudflare。
+3. **策略**：操作选「允许」，包含条件选「电子邮件」，填自己的 Cloudflare 账号邮箱。
+4. **设置变量**：在 Worker 的「变量和机密」中添加两个文本变量，然后部署：
+   - `ACCESS_TEAM`：团队域名，例如 `example.cloudflareaccess.com`
+   - `ACCESS_AUD`：这个应用的「应用程序受众（AUD）标记」
+
+- 只保护 `admin` 路径。`/s/`（订阅）和 `/agent/`（服务器同步）要保持公开，否则客户端和服务器无法使用。
+- Worker 会验证每个请求的 Access 登录凭证。Access 应用被删除或配置错误时，管理页面拒绝访问。
+- 列表里没有 Cloudflare 时，登录方式可以改选「一次性 PIN」（One-time PIN）：登录时输入策略里允许的邮箱，再填写邮件中的验证码。其他步骤相同。
+- 要改回密码登录，删除这两个变量。
+
 ## 更新 Worker
 
 重复部署第 2 步，用新版 `worker.js` 替换代码后部署。数据保存在 D1 中，不受影响。
@@ -117,7 +117,7 @@ ezx worker upgrade off     # 重新允许：ezx worker upgrade on
 
 - Cloudflare 免费版的限制：Worker 每天 10 万次请求，每次运行最多发出 50 个请求；D1 每天 10 万次写入。
 - 每台服务器每次检查约发出 5 个请求，使用免费版时，服务器不要超过 8 台。
-- 节点凭据（UUID、Reality 公钥、Hysteria2 密码等）会保存在 Cloudflare 的 D1 中并经过 Worker，私钥不会。能登录管理页面的人可以在接入的服务器上增删用户、升级 easyxray，请给 Cloudflare 账号开启两步验证。
+- 节点凭据（UUID、Reality 公钥、Hysteria2 密码等）会保存在 Cloudflare 的 D1 中并经过 Worker，私钥不会。能登录管理页面的人可以在接入的服务器上增删用户、升级 easyxray，请使用足够长的随机密码，并给 Cloudflare 账号开启两步验证。
 
 ## 本地测试
 

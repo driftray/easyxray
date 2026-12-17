@@ -255,7 +255,7 @@ mihomo 订阅里的 `easyxray` 策略组可以选：
 - 有新版本时升级 easyxray，无需登录服务器
 - 定时检查服务器，掉线和恢复时发 Telegram 通知
 - 多台服务器的节点合并为一个订阅，每个用户有独立的订阅地址，可以分别限定协议和服务器。mihomo 订阅还支持在指定服务器内自动选择节点
-- 用 Cloudflare 账号登录管理页面
+- 管理页面用密码登录，也可以改用 Cloudflare Access
 
 ### Hysteria2 带宽
 
