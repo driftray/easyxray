@@ -1,28 +1,9 @@
-// 在本机运行 worker.js：用内存模拟 KV 和 D1，供测试和预览管理页面用，不需要 Cloudflare 账号
+// 在本机运行 worker.js：用内存模拟 D1，供测试和预览管理页面用，不需要 Cloudflare 账号
 // 用法：ADMIN_PASSWORD=密码 node extras/worker/dev.mjs [端口]    （需要 Node 22.13 或更新版本）
 import { createServer } from 'node:http';
 import { DatabaseSync } from 'node:sqlite';
 import { pathToFileURL } from 'node:url';
 import worker from './worker.js';
-
-export class MemKV {
-  constructor() {
-    this.m = new Map();
-    this.puts = 0;
-  }
-  async get(k, type) {
-    const v = this.m.get(k);
-    if (v === undefined) return null;
-    return type === 'json' ? JSON.parse(v) : v;
-  }
-  async put(k, v) {
-    this.puts++;
-    this.m.set(k, v);
-  }
-  async delete(k) {
-    this.m.delete(k);
-  }
-}
 
 // 只实现 worker.js 用到的 D1 方法
 export class MemD1 {
@@ -36,8 +17,9 @@ export class MemD1 {
       all: async () => ({ results: this.sql.prepare(text).all(...args) }),
       first: async () => this.sql.prepare(text).get(...args) || null,
       run: async () => {
-        if (!/^CREATE/.test(text)) this.writes++;
-        return this.sql.prepare(text).run(...args);
+        const r = this.sql.prepare(text).run(...args);
+        if (!/^CREATE/.test(text) && r.changes) this.writes++; // 只数真正写了内容的
+        return r;
       },
     });
     return stmt([]);
@@ -58,7 +40,9 @@ export class MemD1 {
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
   const connect = () => ({ opened: Promise.resolve({}), closed: Promise.resolve(), close: async () => {} });
-  const env = { EZX: new MemKV(), DB: new MemD1(), ADMIN_PASSWORD: process.env.ADMIN_PASSWORD, TEST_CONNECT: connect };
+  // CONFIG：早期版本保存在 KV 里的配置（JSON），测试搬到 D1 和共用订阅时用
+  const old = process.env.CONFIG && { get: async (k) => (k === 'config' ? process.env.CONFIG : null) };
+  const env = { EZX: old, DB: new MemD1(), ADMIN_PASSWORD: process.env.ADMIN_PASSWORD, TEST_CONNECT: connect };
   const server = createServer(async (req, res) => {
     const body = await new Promise((ok) => {
       const parts = [];

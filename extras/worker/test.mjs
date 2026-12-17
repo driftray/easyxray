@@ -1,9 +1,9 @@
-// worker.js 的本地测试：用内存模拟 KV 和各服务器的 JSON 订阅，不需要 Cloudflare 账号
+// worker.js 的本地测试：用内存模拟 D1 和各服务器的 JSON 订阅，不需要 Cloudflare 账号
 // 用法：node extras/worker/test.mjs [easyxray 生成的 JSON 订阅文件]
 // 给了文件时，用它当第一台服务器的数据（检验与 easyxray 实际输出的兼容性）
 import { readFileSync } from 'node:fs';
 import worker from './worker.js';
-import { MemD1, MemKV } from './dev.mjs';
+import { MemD1 } from './dev.mjs';
 
 let pass = 0;
 let fail = 0;
@@ -45,6 +45,8 @@ const servers = {
 };
 const down = new Set();
 const woken = []; // 收到唤醒请求的地址
+const sites = []; // 检查过的网站
+let badSite = '';
 let fetches = 0;
 const sent = []; // 发出的 Telegram 消息
 let telegramDown = false;
@@ -69,6 +71,10 @@ globalThis.fetch = async (url, opts) => {
     woken.push(u);
     return new Response('ok');
   }
+  if (u.endsWith('.example.com/')) {
+    sites.push(u);
+    return new Response('', { status: badSite === u ? 502 : 200 });
+  }
   if (down.has(u)) throw new Error('connect failed');
   if (!servers[u]) return new Response('nope', { status: 404 });
   return new Response(JSON.stringify(servers[u]), { headers: { 'Content-Type': 'application/json' } });
@@ -81,7 +87,29 @@ const TEST_CONNECT = ({ hostname, port }) => {
   const opened = closedTcp.has(hostname + ':' + port) ? Promise.reject(new Error('refused')) : Promise.resolve({});
   return { opened, closed: Promise.resolve(), close: async () => {} };
 };
-const env = { EZX: new MemKV(), ADMIN_PASSWORD: 'test-password', TEST_CONNECT };
+const [ua, ub] = Object.keys(servers);
+// 早期版本保存在 KV 里的配置：两台服务器、三个共用订阅
+const legacy = {
+  servers: [{ id: 'aaaaaaaa', name: '日本', url: ua }, { id: 'bbbbbbbb', name: '美国', url: ub }],
+  subs: [
+    { id: 's1', name: '小王', token: '1'.repeat(32), protocols: ['reality-vision'], servers: null },
+    { id: 's2', name: '我', token: '2'.repeat(32), protocols: null, servers: null },
+    { id: 's3', name: '只要美国', token: '3'.repeat(32), protocols: null, servers: ['bbbbbbbb'] },
+  ],
+  notify: { enabled: false, chatId: '7' },
+};
+const kvReads = [];
+const EZX = { get: async (k) => (kvReads.push(k), k === 'config' ? JSON.stringify(legacy) : null) };
+const env = { EZX, DB: new MemD1(), ADMIN_PASSWORD: 'test-password', TEST_CONNECT };
+const readConfig = () => JSON.parse(env.DB.sql.prepare("SELECT value FROM settings WHERE key = 'config'").get().value);
+const editConfig = (f) => {
+  const c = readConfig();
+  f(c);
+  env.DB.sql.prepare("UPDATE settings SET value = ? WHERE key = 'config'").run(JSON.stringify(c));
+};
+let seq = 0;
+const addLegacyServer = (name, url) => editConfig((c) => c.servers.push({ id: 'old' + ++seq, name, url }));
+const addLegacySub = (name, protocols) => editConfig((c) => c.subs.push({ id: 'sub' + ++seq, name, token: String(seq).padStart(32, 'e'), protocols, servers: null }));
 const background = []; // waitUntil 里的后台任务
 const ctx = { waitUntil: (p) => background.push(p) };
 const ORIGIN = 'https://sub.example.com';
@@ -103,31 +131,36 @@ const page = await req('/admin', { headers: { Authorization: auth } });
 check('密码正确能打开管理页', page.status === 200 && (await page.text()).includes('easyxray 管理'));
 check('管理页禁止被嵌入', page.headers.get('X-Frame-Options') === 'DENY');
 check('不带 X-Requested-With 的 POST 被拒绝', (await post('server-add', { name: 'x', url: 'https://x' }, { 'X-Requested-With': '' })).status === 403);
-check('没设密码时管理页关闭', (await worker.fetch(new Request(ORIGIN + '/admin'), { EZX: env.EZX }, ctx)).status === 503);
+check('没设密码时管理页关闭', (await worker.fetch(new Request(ORIGIN + '/admin'), { DB: env.DB }, ctx)).status === 503);
+check('没有绑定 D1 时管理页关闭，订阅返回 404', (await worker.fetch(new Request(ORIGIN + '/admin'), { ADMIN_PASSWORD: 'x' }, ctx)).status === 503 && (await worker.fetch(new Request(ORIGIN + '/s/' + '1'.repeat(32)), {}, ctx)).status === 404);
 check('其他路径返回 404', (await req('/')).status === 404);
 
 console.log('服务器');
-const ua = Object.keys(servers)[0];
-const ub = Object.keys(servers)[1];
-check('地址格式不对时拒绝', (await post('server-add', { name: '日本', url: 'http://a.example.com/s/123/json' })).status === 400);
-check('添加第一台', (await post('server-add', { name: '日本', url: ua })).status === 200);
-check('同名拒绝', (await post('server-add', { name: '日本', url: ub })).status === 400);
-check('添加第二台', (await post('server-add', { name: '美国', url: ub })).status === 200);
 let st = await getState();
 const [ja, us] = st.servers;
+check('早期版本的配置从 KV 搬到 D1', st.servers.length === 2 && st.subs.length === 3 && st.notify.chatId === '7' && readConfig().servers[0].url === ua);
+const reads = kvReads.length;
+await worker.fetch(new Request(ORIGIN + '/admin/api/state', { headers: { Authorization: auth } }), { ...env, EZX: undefined }, ctx);
+await getState();
+check('搬完后不再读 KV', kvReads.length === reads);
+check('添加服务器只要名称', (await (await post('server-add', { name: '韩国' })).json()).id.length === 8);
+check('同名拒绝', (await post('server-add', { name: '日本' })).status === 400);
+st = await getState();
+const korea = st.servers[2];
+check('没接入的服务器没有地址，不影响共用订阅', !korea.url && st.status[korea.id] === null && (await req('/s/' + '2'.repeat(32))).status === 200);
+check('不能给新服务器设置共用节点的地址', (await post('server-update', { id: korea.id, name: '韩国', url: ub })).status === 200 && !(await getState()).servers[2].url);
+check('共用节点的地址格式不对时拒绝', (await post('server-update', { id: ja.id, name: '日本', url: 'http://a.example.com/s/123/json' })).status === 400);
+await post('server-del', { id: korea.id });
 const refresh = await (await post('server-refresh', {})).json();
 check('刷新后两台都拉取成功', refresh.results.every((r) => r.ok && r.nodes > 0));
 st = await getState();
 check('状态里有节点数和协议', st.status[ja.id].ok && st.status[ja.id].nodes > 0 && st.status[us.id].protocols.includes('hysteria2'));
 
 console.log('订阅');
-check('至少选一个协议', (await post('sub-add', { name: '小王', protocols: [], servers: null })).status === 400);
-await post('sub-add', { name: '小王', protocols: ['reality-vision'], servers: null });
-await post('sub-add', { name: '我', protocols: null, servers: null });
-await post('sub-add', { name: '只要美国', protocols: null, servers: [us.id] });
+check('不能再新建共用订阅', (await post('sub-add', { name: '小王', protocols: null, servers: null })).status === 400);
+check('至少选一个协议', (await post('sub-update', { id: 's1', name: '小王', protocols: [], servers: null })).status === 400);
 st = await getState();
 const [wang, me, onlyUs] = st.subs;
-check('订阅令牌是 32 位十六进制且各不相同', st.subs.every((s) => /^[0-9a-f]{32}$/.test(s.token)) && new Set(st.subs.map((s) => s.token)).size === 3);
 
 const allLinks = decode(await (await req('/s/' + me.token)).text()).trim().split('\n');
 const totalNodes = st.status[ja.id].nodes + st.status[us.id].nodes;
@@ -195,7 +228,7 @@ check('没有机器人令牌时不能开启', (await post('notify-save', { enabl
 env.TELEGRAM_BOT_TOKEN = '1:secret';
 check('Chat ID 格式不对时拒绝', (await post('notify-save', { enabled: true, chatId: 'abc' })).status === 400);
 check('能查到给机器人发过消息的人', (await (await post('notify-chats', {})).json()).chats[0].name === '小 明');
-await post('server-add', { name: '美国', url: ub });
+addLegacyServer('美国', ub);
 await post('server-refresh', {});
 check('保存通知设置', (await post('notify-save', { enabled: true, chatId: '42' })).status === 200);
 st = await getState();
@@ -204,23 +237,24 @@ check('状态里不返回机器人令牌', st.notify.enabled && st.notify.tokenS
 check('测试通知', (await post('notify-test', {})).status === 200 && sent.length === 1 && sent[0].chat_id === '42');
 sent.length = 0;
 tcpTried.length = 0;
-const puts = env.EZX.puts;
+const puts = env.DB.writes;
 await cron();
 await cron();
-check('一切正常时不通知、不写 KV', sent.length === 0 && env.EZX.puts === puts);
+check('一切正常时不通知、不写数据库', sent.length === 0 && env.DB.writes === puts);
 check('检查 TCP 端口，不检查 Hysteria2', tcpTried.includes('b.example.com:8001') && !tcpTried.includes('b.example.com:16390'));
 down.add(ub);
+const w0 = env.DB.writes;
 const now = await (await post('check', {})).json();
-check('立即检查能报告问题，不改变状态', now.results[0].problems.length === 0 && now.results[1].problems.length === 1 && env.EZX.puts === puts);
+check('立即检查能报告问题，不改变状态', now.results[0].problems.length === 0 && now.results[1].problems.length === 1 && env.DB.writes === w0);
 await cron();
 check('第一次失败不通知', sent.length === 0);
 await cron();
 check('连续两次失败发一条通知', sent.length === 1 && sent[0].text.startsWith('🔴 美国') && sent[0].text.includes('connect failed'));
 check('管理页能看到问题', (await getState()).monitor[usId].alerted);
-const puts2 = env.EZX.puts;
+const puts2 = env.DB.writes;
 await cron();
 await cron();
-check('持续故障不重复通知、不写 KV', sent.length === 1 && env.EZX.puts === puts2);
+check('持续故障不重复通知、不写数据库', sent.length === 1 && env.DB.writes === puts2);
 down.delete(ub);
 await cron();
 check('恢复后发一条通知并清除状态', sent.length === 2 && sent[1].text.startsWith('🟢 美国') && !(await getState()).monitor[usId]);
@@ -246,13 +280,11 @@ await cron();
 check('删除服务器后清除它的状态', !(await getState()).monitor[usId] && sent.length === 3);
 
 console.log('用户与服务器同步');
-check('没有绑定 D1 时其他功能正常，用户管理提示需要绑定', (await getState()).users === null && (await (await post('user-add', { name: 'a' })).json()).error.includes('D1'));
-check('没有绑定 D1 时同步接口返回 401', (await req('/agent/ping', { headers: { Authorization: 'Bearer ' + 'a'.repeat(64) } })).status === 401);
-env.DB = new MemD1();
-await post('server-add', { name: '美国', url: ub });
+check('密钥不对时同步接口返回 401', (await req('/agent/ping', { headers: { Authorization: 'Bearer ' + 'a'.repeat(64) } })).status === 401);
+addLegacyServer('美国', ub);
 st = await getState();
 const [jid, uid] = st.servers.map((s) => s.id);
-check('绑定 D1 后用户列表为空', st.users.length === 0);
+check('开始时用户列表为空', st.users.length === 0);
 const jkey = (await (await post('agent-key', { id: jid })).json()).key;
 const ukey = (await (await post('agent-key', { id: uid })).json()).key;
 check('接入密钥是 64 位十六进制，数据库里只存摘要', /^[0-9a-f]{64}$/.test(jkey) && !JSON.stringify(env.DB.sql.prepare('SELECT * FROM agents').all()).includes(jkey));
@@ -322,9 +354,9 @@ await settle();
 await report(jkey, { conflicts: ['local@xray.fake'] });
 st = await getState();
 check('与本机用户重名时显示冲突，不一直重试', st.agents[jid].conflicts.join() === 'local' && !st.agents[jid].pending);
-await report(jkey, { wake: 'https://evil.example.net/s/' + 'c'.repeat(32) + '/wake' });
+await report(jkey, { wake: 'https://a.example.com/other' });
 await post('users-sync', {});
-check('唤醒地址不在服务器自己的域名上时不使用', (await settle()).join() === wakeB);
+check('唤醒地址格式不对时不使用', (await settle()).join() === wakeB);
 check('上报格式不对时拒绝', (await agentCall('/agent/sync', jkey, { users: 'x' })).status === 400);
 const newKey = (await (await post('agent-key', { id: jid })).json()).key;
 check('重新生成密钥后旧密钥失效', (await agentCall('/agent/ping', jkey)).status === 401 && (await agentCall('/agent/ping', newKey)).status === 200);
@@ -400,12 +432,12 @@ await setExpiry('');
 check('可以改回不限期', (await userNamed('chen')).expires === '' && (await userNamed('chen')).expiresAt === 0);
 
 await settle();
-await post('sub-add', { name: '朋友', protocols: ['reality-vision', 'hysteria2'], servers: null });
+addLegacySub('朋友', ['reality-vision', 'hysteria2']);
 const friend = (await getState()).subs.find((s) => s.name === '朋友');
 const linksOf = async (tk) => decode(await (await req('/s/' + tk)).text()).trim().split('\n');
 const shared = await linksOf(friend.token);
 check('转换时用户名也要合法且不重名', (await post('user-from-sub', { id: friend.id, name: '朋友' })).status === 400 && (await post('user-from-sub', { id: friend.id, name: 'chen' })).status === 400);
-await post('server-add', { name: '美国', url: ub });
+addLegacyServer('美国', ub);
 check('有服务器没接入时不能转换，并说明是哪台', (await (await post('user-from-sub', { id: friend.id, name: 'friend' })).json()).error.includes('美国'));
 await post('server-del', { id: (await getState()).servers.find((s) => s.name === '美国').id });
 await post('user-from-sub', { id: friend.id, name: 'friend' });
@@ -419,7 +451,7 @@ const after = await linksOf(friend.token);
 check('建好之后同一个地址换成独立凭据，协议限制不变', after.length === 2 && after.every((l) => l.includes('://own@')));
 st = await getState();
 check('转换完成后从共用订阅里移走，用户沿用原地址', !st.subs.some((s) => s.name === '朋友') && st.users.find((u) => u.name === 'friend').token === friend.token && (await linksOf(friend.token)).length === 2);
-await post('sub-add', { name: '临时', protocols: null, servers: null });
+addLegacySub('临时', null);
 const tmp = (await getState()).subs.find((s) => s.name === '临时');
 await post('user-from-sub', { id: tmp.id, name: 'tmp' });
 await post('user-del', { id: (await userNamed('tmp')).id });
@@ -433,16 +465,63 @@ await cron();
 check('很久以前的每日用量会清理，累计保留', env.DB.sql.prepare('SELECT COUNT(*) AS n FROM usage_daily').get().n === 0 && (await userNamed('chen')).usage.total === 0.5 * GB);
 Date.now = realNow;
 
+console.log('共用账户的用量、接入后的检查');
+{
+  const d = new MemD1();
+  const cfg = { servers: [{ id: 'x1', name: '旧', url: ua }], subs: [{ id: 's', name: '共用', token: '9'.repeat(32), protocols: null, servers: null }] };
+  const e = { DB: d, EZX: { get: async (k) => (k === 'config' ? JSON.stringify(cfg) : null) }, ADMIN_PASSWORD: 'pw', TEST_CONNECT };
+  const go = (path, opts) => worker.fetch(new Request(ORIGIN + path, opts), e, ctx);
+  const h = { Authorization: 'Basic ' + btoa('a:pw'), 'X-Requested-With': 'easyxray' };
+  const p = async (a, b) => (await go('/admin/api/' + a, { method: 'POST', headers: h, body: JSON.stringify(b || {}) })).json();
+  const gs = async () => (await go('/admin/api/state', { headers: h })).json();
+  const nid = (await p('server-add', { name: '新' })).id;
+  const k1 = (await p('agent-key', { id: 'x1' })).key;
+  const k2 = (await p('agent-key', { id: nid })).key;
+  const sync = async (key, host, extra) => (await go('/agent/sync', { method: 'POST', headers: { Authorization: 'Bearer ' + key }, body: JSON.stringify({ version: '1.0.1', wake: 'https://' + host + '/s/' + 'f'.repeat(32) + '/wake', users: [], conflicts: [], ...extra }) })).json();
+  check('只告诉有共用账户的服务器要统计哪个用户', (await sync(k1, 'a.example.com')).shared === 'a'.repeat(32) && (await sync(k2, 'n.example.com')).shared === undefined);
+  await sync(k1, 'a.example.com', { shared: { epoch: 'e', up: 10, down: 20 } });
+  await sync(k1, 'a.example.com', { shared: { epoch: 'e', up: 15, down: 20 } });
+  let g = await gs();
+  check('共用账户的用量单独统计，不算作用户', g.sharedUsage.total === 35 && g.sharedUsage.today === 35 && g.sharedUsage.servers.x1.total === 35 && g.users.length === 0);
+  check('用户不能冒用共用账户的名字', (await p('user-add', { name: '_shared', servers: ['x1'] })).error.includes('用户名'));
+  check('接入后有域名', g.agents[nid].host === 'n.example.com');
+  const run = () => worker.scheduled({}, e, ctx);
+  sites.length = 0;
+  tcpTried.length = 0;
+  await run();
+  check('接入的服务器检查网站', sites.includes('https://n.example.com/'));
+  await p('user-add', { name: 'bob', servers: [nid] });
+  await sync(k2, 'n.example.com', { users: [{ email: 'bob@xray.fake', nodes: sampleNodes('bob', 'n.example.com').nodes }] });
+  await run();
+  check('有用户后检查节点的 TCP 端口', tcpTried.includes('n.example.com:8001') && !tcpTried.includes('n.example.com:16390'));
+  badSite = 'https://n.example.com/';
+  await run();
+  await run();
+  g = await gs();
+  check('网站出错时显示问题', g.monitor[nid].reason === '网站：HTTP 502' && !g.monitor.x1);
+  badSite = '';
+  await run();
+  check('恢复后清除', !(await gs()).monitor[nid]);
+  await p('sub-del', { id: 's' });
+  const f = fetches;
+  sites.length = 0;
+  await run();
+  g = await gs();
+  check('没有共用订阅后，接入的服务器不再拉取 JSON 订阅，也不再统计共用账户', sites.length === 2 && g.status.x1 === null && (await sync(k1, 'a.example.com')).shared === undefined && fetches > f);
+  await Promise.all(background.splice(0));
+  woken.splice(0);
+}
+
 console.log('从管理页面升级');
 {
-  const uenv = { EZX: new MemKV(), DB: new MemD1(), ADMIN_PASSWORD: 'pw', TEST_CONNECT };
+  const uenv = { DB: new MemD1(), ADMIN_PASSWORD: 'pw', TEST_CONNECT };
   const bg = [];
   const uctx = { waitUntil: (p) => bg.push(p) };
   const go = (path, opts) => worker.fetch(new Request('https://sub.example.com' + path, opts), uenv, uctx);
   const upost = (a, b) => go('/admin/api/' + a, { method: 'POST', headers: { Authorization: 'Basic ' + btoa('a:pw'), 'X-Requested-With': 'easyxray' }, body: JSON.stringify(b || {}) });
   const ust = async () => (await go('/admin/api/state', { headers: { Authorization: 'Basic ' + btoa('a:pw') } })).json();
   const hosts = ['a', 'b', 'c'];
-  for (const h of hosts) await upost('server-add', { name: h, url: 'https://' + h + '.example.com/s/' + h.repeat(32) + '/json' });
+  for (const h of hosts) await upost('server-add', { name: h });
   const ids = (await ust()).servers.map((s) => s.id);
   const keys = [];
   for (const id of ids) keys.push((await (await upost('agent-key', { id })).json()).key);
@@ -514,7 +593,7 @@ console.log('Cloudflare Access 登录');
     const body = b64(JSON.stringify(head)) + '.' + b64(JSON.stringify({ ...claims, ...c }));
     return body + '.' + b64(await crypto.subtle.sign('RSASSA-PKCS1-v1_5', k.priv, Buffer.from(body)));
   };
-  const aenv = { EZX: new MemKV(), ADMIN_PASSWORD: 'pw', ACCESS_TEAM: 'team', ACCESS_AUD: 'aud1' };
+  const aenv = { DB: new MemD1(), ADMIN_PASSWORD: 'pw', ACCESS_TEAM: 'team', ACCESS_AUD: 'aud1' };
   const open = async (token, e = aenv, path = '/admin', headers = {}) => (await worker.fetch(new Request('https://sub.example.com' + path, { headers: { ...(token && { 'Cf-Access-Jwt-Assertion': token }), ...headers } }), e, { waitUntil() {} })).status;
   const valid = await jwt({});
   check('Access 登录后可以打开页面和接口', (await open(valid)) === 200 && (await open(valid, aenv, '/admin/api/state')) === 200);

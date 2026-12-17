@@ -1,14 +1,15 @@
-// easyxray 多服务器合并订阅（Cloudflare Worker）
+// easyxray 管理页面（Cloudflare Worker）
 //
-// 从几台 easyxray 服务器的 JSON 订阅（https://域名/s/令牌/json）拉取节点，按每个人允许的协议和服务器过滤，
-// 节点名改成「服务器名_协议」，再输出通用订阅（/s/令牌）和 mihomo 订阅（/s/令牌/mihomo）。
-// 管理网页在 /admin，两种登录方式：
-//   Cloudflare Access（推荐）：变量 ACCESS_TEAM（团队域名）和 ACCESS_AUD（应用的 AUD 标记），只接受 Access 签发的登录凭证，不再使用密码；
-//   密码：加密变量 ADMIN_PASSWORD，HTTP Basic 认证。
+// 在 /admin 统一管理一台或多台 easyxray 服务器：添加用户、勾选服务器，接入的服务器自动建好同名用户，并把节点和用量报上来（/agent/）。
+// 每个用户一个订阅地址（/s/令牌 和 /s/令牌/mihomo），合并各台服务器的节点，节点名是「服务器名_协议」。
 //
-// 需要的绑定：KV 命名空间，变量名 EZX（保存配置和各服务器最近一次拉到的节点）。
-// 可选：Cron 触发器（每 5 分钟）检查服务器、刷新节点；加密变量 TELEGRAM_BOT_TOKEN 用来发掉线通知；
-// D1 数据库，变量名 DB：统一管理用户。在页面上添加用户、勾选服务器，接入的服务器自动建好同名用户，并把节点和用量报上来（/agent/）。
+// 登录：变量 ACCESS_TEAM（团队域名）和 ACCESS_AUD（应用的 AUD 标记），只接受 Cloudflare Access 签发的登录凭证。
+//       没有设置时用加密变量 ADMIN_PASSWORD（HTTP Basic 认证）。
+// 绑定：D1 数据库，变量名 DB，保存全部数据。
+// 可选：Cron 触发器（每 5 分钟）检查服务器、处理到期；加密变量 TELEGRAM_BOT_TOKEN 用来发通知。
+//
+// 共用订阅是早期版本的功能，已有的可以继续使用或转为用户，不能新建。它的节点来自服务器的 JSON 订阅（servers.url），
+// 一台服务器上的所有共用订阅用的是同一个用户（共用账户）。
 // 部署方法见同目录的 README.md。
 
 const PROTOCOLS = [
@@ -23,7 +24,7 @@ const FRESH_MS = 30 * 60 * 1000; // 节点缓存 30 分钟内直接用
 const RETRY_MS = 5 * 60 * 1000; // 拉取失败后 5 分钟内不再重试，先用上次的节点
 const FETCH_TIMEOUT_MS = 10 * 1000;
 const CONNECT_TIMEOUT_MS = 8 * 1000;
-const CRON_REFRESH_MS = 29 * 60 * 1000; // 定时任务每次都检查服务器，但节点缓存约 30 分钟才写一次，节省 KV 写入次数
+const CRON_REFRESH_MS = 29 * 60 * 1000; // 定时任务每次都检查服务器，但节点缓存约 30 分钟才写一次，减少写入次数
 const ALERT_AFTER = 2; // 连续几次检查失败才通知
 const USER_DOMAIN = '@xray.fake'; // 服务器上的用户是「用户名@xray.fake」
 const MAX_REPORT = 4 * 1024 * 1024;
@@ -65,7 +66,7 @@ async function route(req, env, ctx) {
 // ---------- 认证 ----------
 
 async function checkAuth(req, env) {
-  if (!env.EZX) return text('还没有绑定 KV 命名空间（变量名 EZX）', 503);
+  if (!env.DB) return text('还没有绑定 D1 数据库（变量名 DB）', 503);
   if (env.ACCESS_TEAM || env.ACCESS_AUD) {
     if (!env.ACCESS_TEAM || !env.ACCESS_AUD) return text('变量 ACCESS_TEAM 和 ACCESS_AUD 需要同时设置，管理页面已关闭', 503);
     const error = await accessError(req, env);
@@ -138,21 +139,35 @@ async function sameSecret(a, b) {
   return diff === 0;
 }
 
-// ---------- 配置与节点缓存（KV） ----------
+// ---------- 配置与节点缓存 ----------
+//
+// 保存在 settings 表，值是 JSON：config 配置，monitor 掉线检查的状态，latest 最新版本，cache:服务器 id 共用节点
 
-async function loadConfig(env) {
-  const cfg = (await env.EZX.get('config', 'json')) || {};
+async function getSetting(env, key) {
+  const r = await (await db(env)).prepare('SELECT value FROM settings WHERE key = ?').bind(key).first();
+  return r ? JSON.parse(r.value) : null;
+}
+
+async function allSettings(env) {
+  return Object.fromEntries((await rows((await db(env)).prepare('SELECT key, value FROM settings'))).map((x) => [x.key, JSON.parse(x.value)]));
+}
+
+async function putSetting(env, key, value) {
+  await (await db(env)).prepare('INSERT OR REPLACE INTO settings (key, value) VALUES (?, ?)').bind(key, JSON.stringify(value)).run();
+}
+
+function cleanConfig(c) {
+  const cfg = c || {};
   return { servers: Array.isArray(cfg.servers) ? cfg.servers : [], subs: Array.isArray(cfg.subs) ? cfg.subs : [], notify: { enabled: false, chatId: '', ...cfg.notify } };
 }
+const loadConfig = async (env) => cleanConfig(await getSetting(env, 'config'));
+const saveConfig = (env, cfg) => putSetting(env, 'config', cfg);
 
-async function saveConfig(env, cfg) {
-  await env.EZX.put('config', JSON.stringify(cfg));
-}
+// 还要不要用这台服务器的共用节点：有共用订阅，或者还没有接入、只能靠它检查服务器
+const usesShared = (cfg, server, joined) => Boolean(server.url) && (cfg.subs.length > 0 || !joined);
 
-// 一台服务器的节点：缓存够新就直接用；否则重新拉取，失败时沿用上次拉到的节点
-async function getNodes(env, server, force = false) {
-  const key = 'cache:' + server.id;
-  const old = await env.EZX.get(key, 'json');
+// 一台服务器的共用节点：缓存够新就直接用；否则重新拉取，失败时沿用上次拉到的节点
+async function getNodes(env, server, old, force = false) {
   const now = Date.now();
   if (!force && old && old.url === server.url) {
     if (old.ok && now - old.fetchedAt < FRESH_MS) return old;
@@ -191,17 +206,19 @@ async function saveNodes(env, server, old, got) {
   const result = got.error
     ? { url: server.url, ok: false, nodes: keep.nodes, fetchedAt: keep.fetchedAt, checkedAt: now, error: got.error, generator: keep.generator }
     : { url: server.url, ok: true, nodes: got.nodes, fetchedAt: now, checkedAt: now, error: '', generator: got.generator };
-  await env.EZX.put('cache:' + server.id, JSON.stringify(result));
+  await putSetting(env, 'cache:' + server.id, result);
   return result;
 }
 
 // ---------- 用户与服务器同步（D1） ----------
 //
 // users 用户，user_servers 用户在哪些服务器上，agents 接入的服务器，user_nodes 服务器报上来的节点。
-// usage_last 每台服务器最近报上来的累计值，usage_daily 每天的用量（北京时间）。
+// usage_last 每台服务器最近报上来的累计值，usage_daily 每天的用量（北京时间）。共用账户的用量记在 SHARED 名下。
 // 服务器实际有的用户（agents.reported）和应有的不同，就是还没同步，定时任务会再唤醒它。
 
+const SCHEMA_VERSION = 1;
 const SCHEMA = [
+  'CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL)',
   "CREATE TABLE IF NOT EXISTS users (id TEXT PRIMARY KEY, name TEXT NOT NULL UNIQUE, note TEXT NOT NULL, token TEXT NOT NULL UNIQUE, enabled INTEGER NOT NULL, protocols TEXT, expires_at INTEGER, reminded TEXT NOT NULL DEFAULT '', created_at INTEGER NOT NULL)",
   'CREATE TABLE IF NOT EXISTS user_servers (user_id TEXT NOT NULL, server_id TEXT NOT NULL, PRIMARY KEY (user_id, server_id))',
   "CREATE TABLE IF NOT EXISTS agents (server_id TEXT PRIMARY KEY, key_hash TEXT NOT NULL UNIQUE, wake_url TEXT NOT NULL DEFAULT '', reported TEXT NOT NULL DEFAULT '[]', conflicts TEXT NOT NULL DEFAULT '[]', version TEXT NOT NULL DEFAULT '', last_seen INTEGER NOT NULL DEFAULT 0, can_upgrade INTEGER NOT NULL DEFAULT 0, upgrade_state TEXT NOT NULL DEFAULT '', upgrade_id TEXT NOT NULL DEFAULT '', upgrade_error TEXT NOT NULL DEFAULT '', upgrade_at INTEGER NOT NULL DEFAULT 0)",
@@ -209,6 +226,7 @@ const SCHEMA = [
   'CREATE TABLE IF NOT EXISTS usage_last (server_id TEXT NOT NULL, name TEXT NOT NULL, user_id TEXT NOT NULL, epoch TEXT NOT NULL, up INTEGER NOT NULL, down INTEGER NOT NULL, total_up INTEGER NOT NULL, total_down INTEGER NOT NULL, used_at INTEGER NOT NULL, PRIMARY KEY (server_id, name))',
   'CREATE TABLE IF NOT EXISTS usage_daily (day TEXT NOT NULL, user_id TEXT NOT NULL, server_id TEXT NOT NULL, up INTEGER NOT NULL, down INTEGER NOT NULL, PRIMARY KEY (day, user_id, server_id))',
 ];
+const SHARED = '_shared'; // 用户名不能以 _ 开头，不会重名
 const DAY_MS = 24 * 60 * 60 * 1000;
 const KEEP_DAYS = 400; // 每天的用量保留多久，累计值一直保留
 const REMIND_MS = 3 * DAY_MS; // 到期前多久提醒
@@ -219,9 +237,9 @@ const ACTIVE = 'u.enabled = 1 AND (u.expires_at IS NULL OR u.expires_at > ?)';
 const dayOf = (ms) => new Date(ms + 8 * 60 * 60 * 1000).toISOString().slice(0, 10);
 const ready = new WeakMap();
 
-// 建表只在每个实例第一次用到时执行；失败时下次重试
+// 每个实例第一次用到时检查一次，没有建过表才建；失败时下次重试
 async function db(env) {
-  if (!ready.has(env.DB)) ready.set(env.DB, env.DB.batch(SCHEMA.map((s) => env.DB.prepare(s))));
+  if (!ready.has(env.DB)) ready.set(env.DB, prepareDb(env));
   try {
     await ready.get(env.DB);
   } catch (e) {
@@ -229,6 +247,25 @@ async function db(env) {
     throw e;
   }
   return env.DB;
+}
+
+async function prepareDb(env) {
+  const d = env.DB;
+  const r = await d.prepare("SELECT value FROM settings WHERE key = 'schema'").first().catch(() => null);
+  if (r && Number(r.value) >= SCHEMA_VERSION) return;
+  await d.batch(SCHEMA.map((s) => d.prepare(s)));
+  const put = (k, v) => d.prepare('INSERT OR IGNORE INTO settings (key, value) VALUES (?, ?)').bind(k, v);
+  const moved = [];
+  if (env.EZX) {
+    // 1.0.0 及以前把配置保存在 KV（变量名 EZX），第一次运行时搬到 D1
+    const config = await env.EZX.get('config');
+    const keys = ['config', 'monitor', 'latest', ...(config ? JSON.parse(config).servers || [] : []).map((s) => 'cache:' + s.id)];
+    for (const k of keys) {
+      const v = k === 'config' ? config : await env.EZX.get(k);
+      if (v) moved.push(put(k, v));
+    }
+  }
+  await d.batch([...moved, put('schema', String(SCHEMA_VERSION))]);
 }
 
 const rows = async (stmt) => (await stmt.all()).results;
@@ -247,7 +284,7 @@ async function wantedUsers(d, serverId) {
 // 服务器用自己的密钥来同步：报上实际有的用户和节点，取回应有的名单
 async function agent(req, env, ctx, path) {
   const m = (req.headers.get('Authorization') || '').match(/^Bearer ([0-9a-f]{64})$/);
-  if (!env.DB || !env.EZX || !m) return json({ error: '未授权' }, 401);
+  if (!env.DB || !m) return json({ error: '未授权' }, 401);
   const d = await db(env);
   const a = await d.prepare('SELECT * FROM agents WHERE key_hash = ?').bind(await sha256Hex(m[1])).first();
   if (!a) return json({ error: '未授权' }, 401);
@@ -268,11 +305,10 @@ async function agent(req, env, ctx, path) {
   for (const u of body.users) if (u && userName(u.email) && Array.isArray(u.nodes)) reported.set(userName(u.email), JSON.stringify(cleanNodes(u.nodes)));
   const conflicts = (Array.isArray(body.conflicts) ? body.conflicts : []).map(userName).filter(Boolean);
 
-  // 唤醒地址必须在这台服务器自己的域名上，避免拿到密钥的人让 Worker 去访问别的地址
   const cfg = await loadConfig(env);
   const server = cfg.servers.find((s) => s.id === a.server_id);
   const wake = String(body.wake || '');
-  const wakeOk = server && /^https:\/\/[^/\s]+\/s\/[0-9a-f]{32}\/wake$/.test(wake) && new URL(wake).host === new URL(server.url).host;
+  const wakeOk = /^https:\/\/[A-Za-z0-9.-]+(:\d+)?\/s\/[0-9a-f]{32}\/wake$/.test(wake);
 
   // 只写有变化的内容，节省 D1 写入次数
   const old = new Map((await rows(d.prepare('SELECT name, nodes FROM user_nodes WHERE server_id = ?').bind(a.server_id))).map((x) => [x.name, x.nodes]));
@@ -287,10 +323,12 @@ async function agent(req, env, ctx, path) {
     if (old.get(name) !== nodes) batch.push(d.prepare('INSERT OR REPLACE INTO user_nodes (server_id, name, nodes, updated_at) VALUES (?, ?, ?, ?)').bind(a.server_id, name, nodes, now));
   }
   for (const name of old.keys()) if (!reported.has(name)) batch.push(d.prepare('DELETE FROM user_nodes WHERE server_id = ? AND name = ?').bind(a.server_id, name));
-  batch.push(...(await usageWrites(d, a.server_id, body.usage, userName, now)));
+  batch.push(...(await usageWrites(d, a.server_id, body.usage, body.shared, userName, now)));
   await d.batch(batch);
   const upgrade = await upgradeResult(env, ctx, d, cfg, a, up);
-  return json({ ok: true, users: (await wantedUsers(d, a.server_id)).map((n) => n + USER_DOMAIN), ...(upgrade && { upgrade }) });
+  // 告诉服务器哪个用户是共用账户（它的订阅令牌），让它也统计用量
+  const shared = server && cfg.subs.length > 0 && (String(server.url || '').match(/\/s\/([0-9a-f]{32})\/json$/) || [])[1];
+  return json({ ok: true, users: (await wantedUsers(d, a.server_id)).map((n) => n + USER_DOMAIN), ...(shared && { shared }), ...(upgrade && { upgrade }) });
 }
 
 // ---------- 升级 easyxray ----------
@@ -351,15 +389,14 @@ function newer(a, b) {
   return false;
 }
 
-// 官方仓库的最新版本，保存在 KV；查不到时沿用上次的
+// 官方仓库的最新版本；查不到时沿用上次的
 async function checkLatest(env, force) {
-  if (!env.DB) return;
-  const old = await env.EZX.get('latest', 'json');
+  const old = await getSetting(env, 'latest');
   if (!force && old && Date.now() - old.at < LATEST_MS) return;
   try {
     const res = await fetch(RELEASES_URL, { redirect: 'manual', headers: { 'User-Agent': 'easyxray-merge' }, signal: AbortSignal.timeout(FETCH_TIMEOUT_MS) });
     const m = (res.headers.get('Location') || '').match(/\/tag\/v(\d+\.\d+\.\d+)$/);
-    if (m) await env.EZX.put('latest', JSON.stringify({ version: m[1], at: Date.now() }));
+    if (m) await putSetting(env, 'latest', { version: m[1], at: Date.now() });
   } catch (e) {
     console.error('检查 easyxray 新版本失败：' + e.message);
   }
@@ -367,14 +404,16 @@ async function checkLatest(env, force) {
 
 // 服务器报上来的是累计值，和上次的差就是新增的用量，所以重复上报、漏报一次都不会算错。
 // epoch 变了说明服务器上的计数从 0 重新开始。返回要执行的写入
-async function usageWrites(d, serverId, usage, userName, now) {
-  if (!usage || typeof usage !== 'object') return [];
-  const ids = new Map((await rows(d.prepare('SELECT id, name FROM users'))).map((u) => [u.name, u.id]));
+// shared 是共用账户的累计值
+async function usageWrites(d, serverId, usage, shared, userName, now) {
+  const list = Object.entries(usage && typeof usage === 'object' ? usage : {}).map(([email, u]) => [userName(email), u]);
+  if (shared) list.push([SHARED, shared]);
+  if (list.length === 0) return [];
+  const ids = new Map((await rows(d.prepare('SELECT id, name FROM users'))).map((u) => [u.name, u.id])).set(SHARED, SHARED);
   const last = new Map((await rows(d.prepare('SELECT * FROM usage_last WHERE server_id = ?').bind(serverId))).map((x) => [x.name, x]));
   const valid = (n) => Number.isSafeInteger(n) && n >= 0;
   const out = [];
-  for (const [email, u] of Object.entries(usage)) {
-    const name = userName(email);
+  for (const [name, u] of list) {
     const id = ids.get(name);
     if (!id || !u || !valid(u.up) || !valid(u.down) || typeof u.epoch !== 'string' || u.epoch.length > 32) continue;
     const old = last.get(name);
@@ -433,7 +472,7 @@ async function wake(env, serverIds) {
   );
 }
 
-// 各台接入的服务器是否已经同步：{ 服务器 id: { pending, conflicts, lastSeen, version, joined } }
+// 各台接入的服务器是否已经同步：{ 服务器 id: { pending, conflicts, lastSeen, version, joined, host } }
 async function agentStates(d) {
   const wanted = {};
   for (const r of await rows(d.prepare('SELECT s.server_id, u.name FROM users u JOIN user_servers s ON s.user_id = u.id WHERE ' + ACTIVE).bind(Date.now()))) {
@@ -443,14 +482,13 @@ async function agentStates(d) {
   for (const a of await rows(d.prepare('SELECT * FROM agents'))) {
     const conflicts = JSON.parse(a.conflicts);
     const want = (wanted[a.server_id] || []).filter((n) => !conflicts.includes(n)).sort();
-    out[a.server_id] = { pending: JSON.stringify(want) !== a.reported, reported: JSON.parse(a.reported), conflicts, lastSeen: a.last_seen, version: a.version, joined: a.last_seen > 0, canUpgrade: Boolean(a.can_upgrade), upgrade: a.upgrade_state, upgradeError: a.upgrade_error };
+    out[a.server_id] = { pending: JSON.stringify(want) !== a.reported, reported: JSON.parse(a.reported), conflicts, lastSeen: a.last_seen, host: a.wake_url ? new URL(a.wake_url).host : '', version: a.version, joined: a.last_seen > 0, canUpgrade: Boolean(a.can_upgrade), upgrade: a.upgrade_state, upgradeError: a.upgrade_error };
   }
   return out;
 }
 
 // 定时任务：唤醒没有同步的服务器（包括有用户刚到期的）、完成订阅转换、提醒到期、清理很久以前的用量
 async function maintainUsers(env) {
-  if (!env.DB) return;
   const d = await db(env);
   const states = await agentStates(d);
   const cfg = await loadConfig(env);
@@ -546,7 +584,6 @@ function insertUser(d, u) {
 }
 
 async function mutateUsers(env, ctx, cfg, action, b) {
-  if (!env.DB) return { error: '还没有绑定 D1 数据库（变量名 DB）' };
   const d = await db(env);
   const later = (ids) => {
     if (ids.length) ctx.waitUntil(wake(env, ids));
@@ -613,7 +650,7 @@ async function mutateUsers(env, ctx, cfg, action, b) {
       const sub = cfg.subs.find((s) => s.id === b.id);
       if (!sub) return { error: '没有这个订阅' };
       if (sub.convert) return { error: '这个订阅正在转换' };
-      const servers = sub.servers || cfg.servers.map((s) => s.id);
+      const servers = sub.servers || cfg.servers.filter((s) => s.url).map((s) => s.id);
       if (servers.length === 0) return { error: '这个订阅里没有服务器' };
       const states = await agentStates(d);
       const missing = cfg.servers.filter((s) => servers.includes(s.id) && !(states[s.id] && states[s.id].joined)).map((s) => s.name);
@@ -629,7 +666,7 @@ async function mutateUsers(env, ctx, cfg, action, b) {
     }
     case 'agent-upgrade': {
       // 给了 id 时只升级这一台，否则是全部
-      const latest = await env.EZX.get('latest', 'json');
+      const latest = await getSetting(env, 'latest');
       const states = await agentStates(d);
       const ids = cfg.servers.map((s) => s.id).filter((id) => {
         const a = states[id];
@@ -649,26 +686,26 @@ async function mutateUsers(env, ctx, cfg, action, b) {
 
 // 删除服务器时清掉它的密钥和用户记录
 async function dropAgent(env, serverId) {
-  if (!env.DB) return;
   const d = await db(env);
   await d.batch(['agents', 'user_servers', 'user_nodes'].map((t) => d.prepare('DELETE FROM ' + t + ' WHERE server_id = ?').bind(serverId)));
 }
 
 // ---------- 掉线检查与 Telegram 通知 ----------
 
-// 定时任务：逐台检查 JSON 订阅和各 TCP 节点端口。连续 ALERT_AFTER 次失败发一条掉线通知，恢复后再发一条。
-// 只在状态变化时写 KV。Worker 不支持 UDP，查不了 Hysteria2；检查从 Cloudflare 的网络发出，也发现不了国内被墙
+// 定时任务：逐台检查网站和各 TCP 节点端口。连续 ALERT_AFTER 次失败发一条掉线通知，恢复后再发一条。
+// 只在状态变化时写数据库。Worker 不支持 UDP，查不了 Hysteria2；检查从 Cloudflare 的网络发出，也发现不了国内被墙
 async function monitor(env) {
-  const cfg = await loadConfig(env);
-  const states = (await env.EZX.get('monitor', 'json')) || {};
+  const all = await allSettings(env);
+  const cfg = cleanConfig(all.config);
+  const agents = await checkTargets(env);
+  const states = all.monitor || {};
   const before = JSON.stringify(states);
   for (const id of Object.keys(states)) if (!cfg.servers.some((s) => s.id === id)) delete states[id];
   const messages = [];
   for (const server of cfg.servers) {
-    const cached = await env.EZX.get('cache:' + server.id, 'json');
-    const old = cached && cached.url === server.url ? cached : null;
-    const { got, problems } = await inspect(env, server, old);
-    if (!old || Date.now() - old.checkedAt >= CRON_REFRESH_MS || (!got.error && !old.ok)) await saveNodes(env, server, old, got);
+    const old = sharedCache(all, server);
+    const { got, problems } = await inspect(env, cfg, server, agents[server.id], old);
+    if (got && (!old || Date.now() - old.checkedAt >= CRON_REFRESH_MS || (!got.error && !old.ok))) await saveNodes(env, server, old, got);
     const st = states[server.id];
     if (problems.length === 0) {
       if (st && st.alerted) messages.push({ id: server.id, text: '🟢 ' + server.name + ' 已恢复\n中断约 ' + duration(Date.now() - st.since) });
@@ -696,16 +733,42 @@ async function monitor(env) {
     if (!m.down) delete states[m.id];
   }
   const after = JSON.stringify(states);
-  if (after !== before) await env.EZX.put('monitor', after);
+  if (after !== before) await putSetting(env, 'monitor', states);
 }
 
-// 检查一台服务器：拉取订阅并试连各 TCP 端口；拉取失败时用上次的节点来试端口
-async function inspect(env, server, old) {
-  const got = await pull(server);
-  const problems = got.error ? ['订阅：' + got.error] : [];
-  const closed = await closedPorts(env, got.error ? (old ? old.nodes : []) : got.nodes);
+// 这台服务器的共用节点缓存，换过地址的不算
+const sharedCache = (all, server) => {
+  const c = all['cache:' + server.id];
+  return c && c.url === server.url ? c : null;
+};
+
+// 接入的服务器要检查什么：{ 服务器 id: { host, nodes } }，节点取自其中一个用户
+async function checkTargets(env) {
+  const d = await db(env);
+  const nodes = new Map((await rows(d.prepare('SELECT server_id, nodes FROM user_nodes GROUP BY server_id'))).map((x) => [x.server_id, JSON.parse(x.nodes)]));
+  return Object.fromEntries((await rows(d.prepare("SELECT server_id, wake_url FROM agents WHERE wake_url != ''"))).map((a) => [a.server_id, { host: new URL(a.wake_url).host, nodes: nodes.get(a.server_id) || [] }]));
+}
+
+// 检查一台服务器的网站和各 TCP 端口。用到共用节点的拉取 JSON 订阅，同时更新节点；拉取失败时用上次的节点来试端口。
+// 还没有接入、也没有共用节点的不检查
+async function inspect(env, cfg, server, target, old) {
+  const got = usesShared(cfg, server, Boolean(target)) ? await pull(server) : null;
+  const site = got ? got.error : target ? await siteError(target.host) : '';
+  const problems = site ? ['网站：' + site] : [];
+  const nodes = [...(target ? target.nodes : []), ...(got ? (got.error ? (old ? old.nodes : []) : got.nodes) : [])];
+  const closed = await closedPorts(env, nodes);
   if (closed.length) problems.push('端口连不上：' + closed.join('、'));
   return { got, problems };
+}
+
+async function siteError(host) {
+  try {
+    const res = await fetch('https://' + host + '/', { headers: { 'User-Agent': 'easyxray-merge' }, signal: AbortSignal.timeout(FETCH_TIMEOUT_MS), cache: 'no-store', redirect: 'manual' });
+    if (res.body) await res.body.cancel();
+    return res.status >= 500 ? 'HTTP ' + res.status : '';
+  } catch (e) {
+    return e && e.name === 'TimeoutError' ? '连接超时' : (e && e.message) || '连接失败';
+  }
 }
 
 // 节点里连不上的 TCP 端口（同一端口只查一次，失败的再试一次）
@@ -776,8 +839,9 @@ async function sendTelegram(env, chatId, message) {
 // ---------- 订阅 ----------
 
 async function collectNodes(env, cfg, sub) {
-  const servers = cfg.servers.filter((s) => !sub.servers || sub.servers.includes(s.id));
-  const results = await Promise.all(servers.map((s) => getNodes(env, s)));
+  const servers = cfg.servers.filter((s) => s.url && (!sub.servers || sub.servers.includes(s.id)));
+  const all = await allSettings(env);
+  const results = await Promise.all(servers.map((s) => getNodes(env, s, sharedCache(all, s))));
   return mergeNodes(servers, results.map((r) => r.nodes), sub.protocols);
 }
 
@@ -808,11 +872,11 @@ function renameMihomo(snippet, name) {
 }
 
 async function subscription(env, token, mihomo) {
-  if (!env.EZX) return text('Not Found', 404);
+  if (!env.DB) return text('Not Found', 404);
   const cfg = await loadConfig(env);
   let sub = cfg.subs.find((s) => s.token === token);
   let user = null;
-  if (env.DB && (!sub || sub.convert)) {
+  if (!sub || sub.convert) {
     const d = await db(env);
     user = (await listUsers(d)).find((u) => u.token === token) || null;
     if (sub && user && (await userReady(d, user))) sub = null;
@@ -892,7 +956,7 @@ async function api(req, env, ctx, url, action) {
     }
     const cfg = await loadConfig(env);
     const b = body || {};
-    const result = /^(user|users|agent)-/.test(action) ? await mutateUsers(env, ctx, cfg, action, b) : await mutate(env, cfg, action, b);
+    const result = /^(user|users|agent)-/.test(action) ? await mutateUsers(env, ctx, cfg, action, b) : await mutate(env, ctx, cfg, action, b);
     if (result.error) return json(result, 400);
     return json(result);
   }
@@ -901,7 +965,7 @@ async function api(req, env, ctx, url, action) {
     const cfg = await loadConfig(env);
     const id = url.searchParams.get('id');
     const sub = cfg.subs.find((s) => s.id === id);
-    const user = !sub && env.DB ? (await listUsers(await db(env))).find((u) => u.id === id) : null;
+    const user = !sub ? (await listUsers(await db(env))).find((u) => u.id === id) : null;
     if (!sub && !user) return json({ error: '没有这个订阅' }, 404);
     const nodes = sub ? await collectNodes(env, cfg, sub) : await userNodes(env, cfg, user);
     return json({ nodes: nodes.map((n) => ({ server: n.server, protocol: n.protocol, name: n.name })) });
@@ -910,25 +974,29 @@ async function api(req, env, ctx, url, action) {
 }
 
 async function state(env, url) {
-  const cfg = await loadConfig(env);
+  const d = await db(env);
+  const all = await allSettings(env);
+  const cfg = cleanConfig(all.config);
+  await finishConversions(env, d, cfg);
+  const agents = await agentStates(d);
+  const targets = await checkTargets(env);
+  for (const [id, a] of Object.entries(agents)) {
+    a.outdated = Boolean(all.latest && a.joined && newer(all.latest.version, a.version));
+    a.protocols = targets[id] ? [...new Set(targets[id].nodes.map((n) => n.protocol))] : [];
+  }
+  // 共用节点的状态，不再用到时为 null
   const status = {};
   for (const s of cfg.servers) {
-    const c = await env.EZX.get('cache:' + s.id, 'json');
-    status[s.id] =
-      c && c.url === s.url
-        ? { ok: c.ok, nodes: c.nodes.length, protocols: [...new Set(c.nodes.map((n) => n.protocol))], fetchedAt: c.fetchedAt, checkedAt: c.checkedAt, error: c.error, generator: c.generator }
-        : null;
+    const c = usesShared(cfg, s, agents[s.id] && agents[s.id].joined) ? sharedCache(all, s) : null;
+    status[s.id] = c && { ok: c.ok, nodes: c.nodes.length, protocols: [...new Set(c.nodes.map((n) => n.protocol))], fetchedAt: c.fetchedAt, checkedAt: c.checkedAt, error: c.error };
   }
-  const monitorState = (await env.EZX.get('monitor', 'json')) || {};
-  const notify = { ...cfg.notify, tokenSet: Boolean(env.TELEGRAM_BOT_TOKEN) };
-  const d = env.DB ? await db(env) : null;
-  if (d) await finishConversions(env, d, cfg);
-  const usage = d ? await usageSummary(d) : {};
-  const users = d ? (await listUsers(d)).map((u) => ({ ...u, usage: usage[u.id] || { today: 0, month: 0, total: 0, usedAt: 0, servers: {} } })) : null;
-  const agents = d ? await agentStates(d) : {};
-  const latest = d ? await env.EZX.get('latest', 'json') : null;
-  for (const a of Object.values(agents)) a.outdated = Boolean(latest && a.joined && newer(latest.version, a.version));
-  return { base: url.origin, protocols: PROTOCOLS, servers: cfg.servers, subs: cfg.subs, status, monitor: monitorState, notify, users, agents, latest: latest ? latest.version : '' };
+  const usage = await usageSummary(d);
+  const none = { today: 0, month: 0, total: 0, usedAt: 0, servers: {} };
+  const users = (await listUsers(d)).map((u) => ({ ...u, usage: usage[u.id] || none }));
+  return {
+    base: url.origin, protocols: PROTOCOLS, servers: cfg.servers, subs: cfg.subs, status, monitor: all.monitor || {}, users, agents,
+    sharedUsage: usage[SHARED] || none, notify: { ...cfg.notify, tokenSet: Boolean(env.TELEGRAM_BOT_TOKEN) }, latest: all.latest ? all.latest.version : '',
+  };
 }
 
 function cleanName(v) {
@@ -942,26 +1010,29 @@ function cleanList(v, allowed) {
   return [...new Set(v.map(String))].filter((x) => allowed.includes(x));
 }
 
-async function mutate(env, cfg, action, b) {
+async function mutate(env, ctx, cfg, action, b) {
   const serverIds = cfg.servers.map((s) => s.id);
   switch (action) {
     case 'server-add':
     case 'server-update': {
       const name = cleanName(b.name);
-      const target = String(b.url || '').trim();
       if (!name) return { error: '请填写服务器名称' };
-      if (!/^https:\/\/[^/\s]+\/s\/[0-9a-f]{32}\/json$/.test(target)) {
-        return { error: 'JSON 订阅地址格式应为 https://域名/s/令牌/json（在服务器上运行 ezx sub 查看）' };
-      }
       if (cfg.servers.some((s) => s.name === name && s.id !== b.id)) return { error: '已经有同名的服务器' };
       if (action === 'server-add') {
-        cfg.servers.push({ id: randomHex(8), name, url: target });
-      } else {
-        const s = cfg.servers.find((x) => x.id === b.id);
-        if (!s) return { error: '没有这台服务器' };
-        s.name = name;
+        const id = randomHex(8);
+        cfg.servers.push({ id, name });
+        await saveConfig(env, cfg);
+        return { ok: true, id };
+      }
+      const s = cfg.servers.find((x) => x.id === b.id);
+      if (!s) return { error: '没有这台服务器' };
+      // 只有早期版本添加的服务器才有共用节点的地址
+      if (s.url && b.url !== undefined) {
+        const target = String(b.url).trim();
+        if (!/^https:\/\/[^/\s]+\/s\/[0-9a-f]{32}\/json$/.test(target)) return { error: 'JSON 订阅地址格式应为 https://域名/s/令牌/json' };
         s.url = target;
       }
+      s.name = name;
       await saveConfig(env, cfg);
       return { ok: true };
     }
@@ -977,17 +1048,21 @@ async function mutate(env, cfg, action, b) {
       cfg.servers = cfg.servers.filter((s) => s.id !== b.id);
       for (const sub of cfg.subs) if (sub.servers) sub.servers = sub.servers.filter((id) => id !== b.id);
       await saveConfig(env, cfg);
-      await env.EZX.delete('cache:' + b.id);
+      await (await db(env)).prepare('DELETE FROM settings WHERE key = ?').bind('cache:' + b.id).run();
       await dropAgent(env, b.id);
       return { ok: true };
     }
     case 'server-refresh': {
+      // 通知接入的服务器来同步；用到共用节点的重新拉取
       const list = b.id ? cfg.servers.filter((s) => s.id === b.id) : cfg.servers;
-      const results = await Promise.all(list.map((s) => getNodes(env, s, true)));
+      const all = await allSettings(env);
+      const targets = await checkTargets(env);
+      ctx.waitUntil(wake(env, list.map((s) => s.id)));
+      const shared = list.filter((s) => usesShared(cfg, s, Boolean(targets[s.id])));
+      const results = await Promise.all(shared.map((s) => getNodes(env, s, sharedCache(all, s), true)));
       if (!b.id) await checkLatest(env, true);
-      return { ok: true, results: results.map((r, i) => ({ id: list[i].id, ok: r.ok, nodes: r.nodes.length, error: r.error })) };
+      return { ok: true, results: results.map((r, i) => ({ id: shared[i].id, ok: r.ok, nodes: r.nodes.length, error: r.error })) };
     }
-    case 'sub-add':
     case 'sub-update': {
       const name = cleanName(b.name);
       if (!name) return { error: '请填写名称' };
@@ -995,14 +1070,10 @@ async function mutate(env, cfg, action, b) {
       const servers = cleanList(b.servers, serverIds);
       if (protocols && protocols.length === 0) return { error: '至少选择一个协议' };
       if (servers && servers.length === 0) return { error: '至少选择一台服务器' };
-      if (action === 'sub-add') {
-        cfg.subs.push({ id: randomHex(8), name, token: randomHex(32), protocols, servers });
-      } else {
-        const s = cfg.subs.find((x) => x.id === b.id);
-        if (!s) return { error: '没有这个订阅' };
-        if (s.convert) return { error: '这个订阅正在转换为用户，完成后再操作' };
-        Object.assign(s, { name, protocols, servers });
-      }
+      const s = cfg.subs.find((x) => x.id === b.id);
+      if (!s) return { error: '没有这个订阅' };
+      if (s.convert) return { error: '这个订阅正在转换为用户，完成后再操作' };
+      Object.assign(s, { name, protocols, servers });
       await saveConfig(env, cfg);
       return { ok: true };
     }
@@ -1021,11 +1092,11 @@ async function mutate(env, cfg, action, b) {
       return { ok: true };
     }
     case 'check': {
+      const all = await allSettings(env);
+      const targets = await checkTargets(env);
+      const list = cfg.servers.filter((s) => targets[s.id] || s.url);
       const results = [];
-      for (const s of cfg.servers) {
-        const old = await env.EZX.get('cache:' + s.id, 'json');
-        results.push({ name: s.name, problems: (await inspect(env, s, old && old.url === s.url ? old : null)).problems });
-      }
+      for (const s of list) results.push({ name: s.name, problems: (await inspect(env, cfg, s, targets[s.id], sharedCache(all, s))).problems });
       return { ok: true, results };
     }
     case 'notify-save': {
@@ -1399,9 +1470,9 @@ function userState(u) {
 }
 function serverState(s) {
   const st = S.status[s.id];
-  if (S.monitor[s.id] || (st && !st.ok)) return ['bad', '有问题'];
-  if (!st) return ['', '还没有拉取'];
   const a = S.agents[s.id];
+  if (S.monitor[s.id] || (st && !st.ok)) return ['bad', '有问题'];
+  if (!s.url && !(a && a.joined)) return ['', '未接入'];
   if (a && a.joined && a.conflicts.length) return ['bad', '同名冲突'];
   if (a && a.upgrade === 'failed') return ['bad', '升级失败'];
   if (a && a.upgrade === 'sent') return ['warn', '正在升级'];
@@ -1413,18 +1484,19 @@ function serverState(s) {
 // ---------- 页面 ----------
 
 const TABS = [
-  ['users', '用户', () => (S.users ? S.users.length : null), viewUsers],
+  ['users', '用户', () => S.users.length, viewUsers],
   ['servers', '服务器', () => S.servers.length, viewServers],
   ['subs', '共用订阅', () => S.subs.length, viewSubs],
   ['notify', '掉线通知', () => null, viewNotify],
 ];
 
 function render() {
-  if (!TABS.some((t) => t[0] === tab)) tab = S.servers.length === 0 ? 'servers' : S.users ? 'users' : 'subs';
+  const tabs = TABS.filter((t) => t[0] !== 'subs' || S.subs.length); // 共用订阅只保留已有的，没有时不显示
+  if (!tabs.some((t) => t[0] === tab)) tab = S.servers.length === 0 ? 'servers' : 'users';
   const bad = S.servers.filter((s) => serverState(s)[0] === 'bad').length;
-  $('sum').textContent = S.servers.length === 0 ? '' : bad ? bad + ' 台服务器有问题' : S.servers.length + ' 台服务器正常';
+  $('sum').textContent = S.servers.length === 0 ? '' : bad ? bad + ' 台服务器有问题' : S.servers.length + ' 台服务器';
   $('sum').className = 'sum' + (bad ? ' err' : '');
-  $('tabs').replaceChildren(...TABS.map(([id, title, count]) => el('button', {
+  $('tabs').replaceChildren(...tabs.map(([id, title, count]) => el('button', {
     type: 'button', role: 'tab', 'aria-selected': String(id === tab),
     onclick: () => { tab = id; history.replaceState(null, '', '#' + id); render(); },
   }, title, count() === null ? null : el('span', { class: 'n' + (id === 'servers' && bad ? ' alert' : '') }, count()))));
@@ -1469,7 +1541,6 @@ function subFacts(token, id) {
 // ---------- 用户 ----------
 
 function viewUsers() {
-  if (!S.users) return [empty('还没有绑定 D1 数据库', '在 Worker 的「绑定」里添加 D1 数据库，变量名 DB，就可以在这里统一管理各台服务器的用户。')];
   const joined = S.servers.some((s) => S.agents[s.id] && S.agents[s.id].joined);
   if (!joined) return [empty('先接入一台服务器', '接入后，在这里添加的用户会自动建到服务器上。', btn('去接入服务器', () => { tab = 'servers'; render(); }, 'main'))];
   const add = btn('添加用户', () => userDialog(null), 'main');
@@ -1492,9 +1563,9 @@ function viewUsers() {
           btn('修改', () => userDialog(u)),
           btn('重置订阅地址', () => ask('重置「' + u.name + '」的订阅地址？', '旧地址立即失效，需要把新地址发给对方。已经导入的节点不受影响。', '重置', () => then(call('user-token', { id: u.id }), '已重置，请把新地址发给对方'))),
           u.enabled
-            ? btn('停用', () => ask('停用「' + u.name + '」？', '节点和订阅都会失效，以后可以重新启用。所在服务器上其他人的连接会断开一下。', '停用', () => then(call('user-enable', { id: u.id, enabled: false }), '已停用', true)))
+            ? btn('停用', () => ask('停用「' + u.name + '」？', '节点和订阅都会失效，以后可以重新启用。所在服务器上其他人的连接会短暂中断。', '停用', () => then(call('user-enable', { id: u.id, enabled: false }), '已停用', true)))
             : btn('启用', () => act('user-enable', { id: u.id, enabled: true }, '已启用').then((r) => r && watch())),
-          btn('删除', () => ask('删除「' + u.name + '」？', '节点和订阅都会失效，无法恢复。所在服务器上其他人的连接会断开一下。', '删除', () => then(call('user-del', { id: u.id }), '已删除', true)), 'danger')),
+          btn('删除', () => ask('删除「' + u.name + '」？', '节点和订阅都会失效，无法恢复。所在服务器上其他人的连接会短暂中断。', '删除', () => then(call('user-del', { id: u.id }), '已删除', true)), 'danger')),
       ]))),
   ];
 }
@@ -1542,45 +1613,45 @@ function versionInfo(a) {
 function upgradeDialog(s) {
   const n = S.servers.filter(canUpgrade).length;
   dialog(s ? '升级「' + s.name + '」？' : '升级 ' + n + ' 台服务器？', [
-    el('p', {}, '升级到 easyxray ' + S.latest + '。服务器从 GitHub 下载并校验，失败时自动换回原来的版本。升级时连接可能会断开一下。'),
-    s ? null : el('p', {}, '一台一台升级，有一台失败就停下。'),
+    el('p', {}, '升级到 easyxray ' + S.latest + '。服务器从 GitHub 下载并校验，失败时自动恢复原来的版本。升级时连接可能会短暂中断。'),
+    s ? null : el('p', {}, '逐台升级，任意一台失败时停止。'),
   ], '升级', () => then(call('agent-upgrade', s ? { id: s.id } : {}), '已开始升级', true));
 }
 
 function viewServers() {
   const add = btn('添加服务器', () => serverDialog(null), 'main');
-  if (S.servers.length === 0) return [empty('还没有服务器', '添加 easyxray 服务器的 JSON 订阅地址。', add)];
-  const allJoined = !S.users || S.servers.every((s) => S.agents[s.id] && S.agents[s.id].joined);
+  if (S.servers.length === 0) return [empty('还没有服务器', '添加后在服务器上运行一条命令接入。', add)];
+  const allJoined = S.servers.every((s) => S.agents[s.id] && S.agents[s.id].joined);
   return [
-    head('节点按这个顺序排列，mihomo 的「故障切换」优先使用前面的服务器。', btn('全部刷新', () => { toast('正在刷新…'); act('server-refresh', {}, '已刷新'); }),
+    head('节点按这个顺序排列，mihomo 的「故障切换」优先使用前面的服务器。', btn('全部刷新', () => { toast('正在刷新…'); act('server-refresh', {}, '已刷新').then((r) => r && watch(2)); }),
       S.servers.some(canUpgrade) ? btn('全部升级', () => upgradeDialog(null)) : null, add),
     el('div', { class: 'list' }, S.servers.map((s, i) => {
       const st = S.status[s.id];
       const mon = S.monitor[s.id];
       const a = S.agents[s.id];
       const joined = a && a.joined;
-      const host = new URL(s.url).host;
+      const host = (a && a.host) || (s.url ? new URL(s.url).host : '');
       const sync = !joined ? '未接入' : [tag(a.pending ? 'warn' : 'ok', a.pending ? '等待同步' : '已同步'), a.reported.length + ' 个用户，' + ago(a.lastSeen) + '联系过',
         a.conflicts.length ? el('div', { class: 'err' }, '服务器上已有同名用户，没有添加：' + a.conflicts.join('、')) : null];
-      return item(s.id, s.name, '', host + (st ? ' · ' + st.nodes + ' 个节点' : '') + (S.users ? (joined ? ' · ' + a.reported.length + ' 个用户' + (a.version ? ' · ' + a.version + (a.outdated ? '（可升级）' : '') : '') : ' · 未接入用户管理') : ''), tag(...serverState(s)),
+      return item(s.id, s.name, '', [host, ...(joined ? [a.reported.length + ' 个用户', a.version && a.version + (a.outdated ? '（可升级）' : '')] : ['未接入'])].filter(Boolean).join(' · '), tag(...serverState(s)),
         // 有服务器没接入时，其他行也留出按钮的位置，保持对齐
         !allJoined ? (joined ? ' ' : btn('接入', () => joinDialog(s))) : null,
         () => [
           facts([
             mon ? ['问题', el('span', { class: 'err' }, mon.reason + '（' + ago(mon.since) + '开始）')] : null,
-            ['节点', !st ? '还没有拉取' : [st.ok ? null : el('div', { class: 'err' }, '拉取失败：' + st.error), st.nodes + ' 个，' + ago(st.fetchedAt) + '更新', st.protocols.length ? '（' + st.protocols.map(protoTitle).join('、') + '）' : '']],
-            S.users ? ['用户同步', sync] : null,
+            ['用户同步', sync],
+            joined && a.protocols.length ? ['协议', protoText(a.protocols)] : null,
             joined ? ['easyxray', versionInfo(a)] : null,
-            ['订阅来源', el('code', {}, 'https://' + host + '/s/' + s.url.split('/s/')[1].slice(0, 6) + '…/json')],
+            st ? ['共用节点', [st.ok ? null : el('div', { class: 'err' }, '拉取失败：' + st.error), st.nodes + ' 个，' + ago(st.fetchedAt) + '更新']] : null,
           ]),
           el('div', { class: 'btns' },
             canUpgrade(s) ? btn('升级', () => upgradeDialog(s), 'main') : null,
             btn('修改', () => serverDialog(s)),
-            btn('刷新', () => act('server-refresh', { id: s.id }, '已刷新')),
+            joined || st ? btn('刷新', () => act('server-refresh', { id: s.id }, '已刷新').then((r) => r && joined && watch(2))) : null,
             i > 0 ? btn('上移', () => act('server-up', { id: s.id }, '已上移')) : null,
-            S.users ? btn(joined ? '重新接入' : '接入', () => (joined
+            btn(joined ? '重新接入' : '接入', () => (joined
               ? ask('重新接入「' + s.name + '」？', '会生成新密钥，旧密钥立即失效，需要在服务器上重新运行命令。已有用户不受影响。', '生成新密钥', () => { setTimeout(() => joinDialog(s)); return Promise.resolve(); })
-              : joinDialog(s))) : null,
+              : joinDialog(s))),
             btn('删除', () => ask('删除服务器「' + s.name + '」？', '所有订阅里都不再有它的节点。' + (joined && a.reported.length ? '服务器上由这里添加的 ' + a.reported.length + ' 个用户不会自动删除。' : ''), '删除', () => then(call('server-del', { id: s.id }), '已删除')), 'danger')),
         ]);
     })),
@@ -1589,15 +1660,16 @@ function viewServers() {
 
 function serverDialog(s) {
   const name = el('input', { type: 'text', placeholder: '日本', value: s ? s.name : '', autocomplete: 'off' });
-  const url = el('input', { type: 'url', placeholder: 'https://域名/s/令牌/json', value: s ? s.url : '', autocomplete: 'off' });
+  // 早期版本添加的服务器，还有共用订阅时可以修改共用节点的地址
+  const url = s && s.url && S.subs.length ? el('input', { type: 'url', value: s.url, autocomplete: 'off' }) : null;
   dialog(s ? '修改服务器' : '添加服务器', [
     field('名称', name, '显示在节点名里，例如「日本_Hysteria2」'),
-    field('JSON 订阅地址', url, ['在服务器上运行 ', el('code', {}, 'ezx sub 用户'), ' 查看。用于共用订阅和掉线检查']),
+    url ? field('共用节点的 JSON 订阅地址', url, '用于共用订阅') : null,
   ], s ? '保存' : '添加', async () => {
-    await call(s ? 'server-update' : 'server-add', { id: s ? s.id : undefined, name: name.value, url: url.value.trim() });
-    await load();
-    await call('server-refresh', { id: s ? s.id : S.servers[S.servers.length - 1].id });
+    const r = await call(s ? 'server-update' : 'server-add', { id: s ? s.id : undefined, name: name.value, url: url ? url.value.trim() : undefined });
+    if (url) await call('server-refresh', { id: s.id });
     await then(Promise.resolve(), s ? '已保存' : '已添加');
+    if (!s) setTimeout(() => joinDialog(S.servers.find((x) => x.id === r.id)));
   });
 }
 
@@ -1618,22 +1690,27 @@ async function joinDialog(s) {
 // ---------- 共用订阅 ----------
 
 function viewSubs() {
-  const add = btn('添加订阅', () => subDialog(null), 'main');
-  if (S.subs.length === 0) return [empty('还没有共用订阅', '订阅里的人共用每台服务器上同一个用户的节点。', S.servers.length ? add : null)];
+  const u = S.sharedUsage;
+  const sources = S.servers.filter((s) => s.url);
+  const missing = sources.filter((s) => !u.servers[s.id]).map((s) => s.name);
   return [
-    head('订阅里的人共用每台服务器上同一个用户的节点，不能分别统计用量和停用。', add),
+    head('这些订阅共用每台服务器上的同一个账户，不能分别统计和停用。转为用户后有独立的凭据，订阅地址不变。', btn('刷新用量', () => act('users-sync', {}, '正在从服务器读取…').then((r) => r && watch(3)))),
+    el('section', { class: 'panel' },
+      el('h2', {}, '共用账户的用量'),
+      usageTable({ servers: sources.map((s) => s.id).filter((id) => u.servers[id]), usage: u }),
+      missing.length ? el('div', { class: 'hint' }, '还没有统计：' + missing.join('、') + '。服务器接入并升级到最新版本后开始统计。') : null),
     el('div', { class: 'list' }, S.subs.map((sub) => item(
       sub.id, sub.name, '', (sub.servers ? sub.servers.map(serverName).join('、') || '没有服务器' : '全部服务器') + ' · ' + protoText(sub.protocols), sub.convert ? tag('warn', '正在转换') : null,
       btn('复制订阅', () => copy(S.base + '/s/' + sub.token)),
       () => [
         facts([
-          ['服务器', sub.servers ? sub.servers.map(serverName).join('、') || '没有服务器' : '全部，以后新加的也包含'],
+          ['服务器', sub.servers ? sub.servers.map(serverName).join('、') || '没有服务器' : '全部服务器'],
           ['协议', protoText(sub.protocols)],
           ...subFacts(sub.token, sub.id),
         ]),
         sub.convert ? el('p', { class: 'hint', style: 'margin:0' }, '正在各台服务器上建立用户。完成前这个地址继续使用共用节点，完成后自动移到「用户」，地址不变。') : el('div', { class: 'btns' },
           btn('修改', () => subDialog(sub)),
-          S.users ? btn('转为用户', () => convertDialog(sub)) : null,
+          btn('转为用户', () => convertDialog(sub)),
           btn('重置订阅地址', () => ask('重置「' + sub.name + '」的订阅地址？', '旧地址立即失效，需要把新地址发给对方。已经导入的节点不受影响。', '重置', () => then(call('sub-token', { id: sub.id }), '已重置，请把新地址发给对方'))),
           btn('删除', () => ask('删除订阅「' + sub.name + '」？', '对方将无法再更新订阅，已经导入的节点仍然可以使用。', '删除', () => then(call('sub-del', { id: sub.id }), '已删除')), 'danger')),
       ]))),
@@ -1645,19 +1722,19 @@ function convertDialog(sub) {
   dialog('把「' + sub.name + '」转为用户', [
     el('p', {}, '订阅地址不变，不用重新发给对方。转换后有独立的凭据，可以单独查看用量、停用和设置到期日。'),
     field('用户名', name, '英文字母、数字和 . _ -'),
-    sub.servers ? null : el('p', {}, '这个订阅包含全部服务器。转换后包含现在的 ' + S.servers.length + ' 台，以后新加的需要手动勾选。'),
+    sub.servers ? null : el('p', {}, '这个订阅包含全部服务器。转换后包含现在的 ' + S.servers.filter((s) => s.url).length + ' 台，以后新加的需要手动勾选。'),
   ], '转换', () => then(call('user-from-sub', { id: sub.id, name: name.value }), '正在转换', true));
 }
 
 function subDialog(sub) {
-  const name = el('input', { type: 'text', placeholder: '朋友', value: sub ? sub.name : '', autocomplete: 'off' });
-  dialog(sub ? '修改订阅' : '添加订阅', [
+  const name = el('input', { type: 'text', value: sub.name, autocomplete: 'off' });
+  dialog('修改订阅', [
     field('名称', name),
-    checks('服务器', S.servers.map((s) => [s.id, s.name]), sub ? sub.servers : null, 's'),
-    checks('协议', S.protocols, sub ? sub.protocols : null, 'p', '全部勾选时，以后新加的服务器和协议也会自动包含'),
-  ], sub ? '保存' : '添加', (form) => then(
-    call(sub ? 'sub-update' : 'sub-add', { id: sub ? sub.id : undefined, name: name.value, servers: picked(form, 's', true), protocols: picked(form, 'p', true) })
-      .then(() => { if (sub) delete previews[sub.id]; }), sub ? '已保存' : '已添加'));
+    checks('服务器', S.servers.filter((s) => s.url).map((s) => [s.id, s.name]), sub.servers, 's'),
+    checks('协议', S.protocols, sub.protocols, 'p'),
+  ], '保存', (form) => then(
+    call('sub-update', { id: sub.id, name: name.value, servers: picked(form, 's', true), protocols: picked(form, 'p', true) })
+      .then(() => { delete previews[sub.id]; }), '已保存'));
 }
 
 // ---------- 掉线通知 ----------
@@ -1689,7 +1766,7 @@ function viewNotify() {
         btn('发送测试通知', () => run(async () => { await call('notify-save', body()); await call('notify-test', {}); toast('已发送，请看 Telegram'); })))),
     el('section', { class: 'panel' },
       el('h2', {}, '检查服务器'),
-      el('div', { class: 'hint', style: 'margin:0 0 12px' }, '每 5 分钟检查一次订阅和 TCP 端口，连续两次失败才通知。查不了 Hysteria2（UDP），也发现不了在国内被墙。'),
+      el('div', { class: 'hint', style: 'margin:0 0 12px' }, '每 5 分钟检查一次网站和 TCP 端口，连续两次失败才通知。查不了 Hysteria2（UDP），也发现不了在国内被墙。'),
       btn('立即检查', () => run(async () => {
         results.replaceChildren(el('li', { class: 'hint' }, '正在检查…'));
         const r = await call('check', {});

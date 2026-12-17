@@ -1,12 +1,13 @@
 # shellcheck shell=bash
-# 接入合并订阅的 Worker：在 Worker 的管理页面统一增删用户，这台服务器照着同步（extras/worker）
+# 接入 Worker：在 Worker 的管理页面统一增删用户，这台服务器照着同步（extras/worker）
 #   唤醒：Worker 有变化时访问 https://域名/s/<唤醒令牌>/wake，Nginx 记一行日志，systemd 发现日志变化后运行一次同步。
 #         唤醒请求里没有任何内容，用户名单由这台服务器用自己的密钥去 Worker 取
 #   同步：上报由 Worker 管理的用户和他们的节点，取回应有的名单，不一致时增删，再上报一次
 #   用量：每次同步和停止 Xray 之前（包括服务器重启、证书续期）读取统计，累加到 usage.json，上报累计值，由 Worker 算出每天的用量
 #   升级：在管理页面点「升级」后，同步时会收到一个编号，随后运行 ezx update 并上报结果。
 #         Worker 只能让它升级到官方仓库的最新版本，不能指定版本、下载地址或命令；可以用 ezx worker upgrade off 关闭
-#   只增删带 managed 标记的用户，本机自己建的用户不动。状态在 .worker（url、key、wakeToken、upgrade）
+#   共用账户：早期版本的共用订阅用的是本机的一个普通用户，Worker 用它的订阅令牌指明是哪一个，只多统计它的用量
+#   只增删带 managed 标记的用户，本机自己建的用户不动。状态在 .worker（url、key、wakeToken、upgrade、shared）
 
 # 唤醒日志由 Nginx 主进程（root）打开，放在只有 root 能写的目录，不放在 Xray 服务用户的日志目录
 EZ_WAKE=${EZ_ETC}/wake
@@ -147,7 +148,18 @@ worker_xray_stats() {
             {e: $n[1], k: (if $n[3] == "uplink" then "up" else "down" end), v: ((.value // 0) | tonumber)}) as $x ({}; .[$x.e][$x.k] = $x.v))}'
 }
 
-# 把新增的用量加到累计值里。只统计由 Worker 管理的用户；刚删除的用户留着，等上报后再清理。
+# 要统计用量的用户：由 Worker 管理的用户和共用账户
+worker_counted() { jq -c '.worker.shared as $s | [.users[] | select(.managed or ($s and .subToken == $s)) | .email]' "${EZ_STATE}"; }
+
+# Worker 指明的共用账户有变化时记下来，下次同步开始统计
+worker_shared_set() {
+    local token=$1
+    [[ "${token}" =~ ^[0-9a-f]{32}$ ]] || token=''
+    [[ "$(jq -r '.worker.shared // ""' "${EZ_STATE}")" == "${token}" ]] && return 0
+    state_update 'if $t == "" then del(.worker.shared) else .worker.shared = $t end' --arg t "${token}"
+}
+
+# 把新增的用量加到累计值里。只统计 worker_counted 里的用户；刚删除的用户留着，等上报后再清理。
 # epoch 标记一段连续的累计：文件丢失或用户重建后会变，Worker 据此知道计数是从 0 重新开始的。
 # 停止 Xray 时也会调用，这时其他操作可能拿着 easyxray 的写锁在等它停止，所以用单独的锁
 worker_usage_collect() (
@@ -160,10 +172,10 @@ worker_usage_collect() (
     jq -e '.users and .total' "${EZ_USAGE}" >/dev/null 2>&1 || (umask 077 && printf '{"run":"","users":{},"total":{}}\n' >"${EZ_USAGE}")
     tmp=$(mktemp "${EZ_USAGE}.XXXXXX")
     if jq -c --argjson now "${now}" --arg epoch "$(rand_hex 16)" \
-        --argjson managed "$(jq -c '[.users[] | select(.managed) | .email]' "${EZ_STATE}")" '
+        --argjson counted "$(worker_counted)" '
         (if .run == $now.run then .users else {} end) as $base |
         reduce ($now.users | to_entries[]) as $u (.;
-            if (.total[$u.key] or ($managed | index($u.key))) then
+            if (.total[$u.key] or ($counted | index($u.key))) then
                 .total[$u.key] |= ((. // {epoch: $epoch, up: 0, down: 0})
                     | .up += ([($u.value.up // 0) - ($base[$u.key].up // 0), 0] | max)
                     | .down += ([($u.value.down // 0) - ($base[$u.key].down // 0), 0] | max))
@@ -175,13 +187,13 @@ worker_usage_collect() (
     fi
 )
 
-# 上报成功后，清理已经不由 Worker 管理的用户
+# 上报成功后，清理已经不用统计的用户
 worker_usage_prune() {
     local tmp
     [[ -s "${EZ_USAGE}" ]] || return 0
     tmp=$(mktemp "${EZ_USAGE}.XXXXXX")
-    jq -c --argjson managed "$(jq -c '[.users[] | select(.managed) | .email]' "${EZ_STATE}")" \
-        '.total |= with_entries(select(.key as $e | $managed | index($e)))' "${EZ_USAGE}" >"${tmp}" && mv -f "${tmp}" "${EZ_USAGE}"
+    jq -c --argjson counted "$(worker_counted)" \
+        '.total |= with_entries(select(.key as $e | $counted | index($e)))' "${EZ_USAGE}" >"${tmp}" && mv -f "${tmp}" "${EZ_USAGE}"
     rm -f "${tmp}"
 }
 
@@ -272,17 +284,19 @@ worker_request() {
     return 1
 }
 
-# 上报内容：由 Worker 管理的用户和节点、累计用量，以及与本机用户重名、无法添加的用户
+# 上报内容：由 Worker 管理的用户和节点、累计用量，以及与本机用户重名、无法添加的用户。共用账户的用量单独放，不带邮箱
 worker_report() {
-    local conflicts=$1 email token
+    local conflicts=$1 email token shared
+    shared=$(jq -r '.worker.shared as $s | first(.users[] | select($s and .subToken == $s and (.managed | not)) | .email) // ""' "${EZ_STATE}")
     {
         while IFS=$'\t' read -r email token; do
             [[ -f "${EZ_SUB}/${token}.json" ]] || continue
             jq -c --arg e "${email}" '{email: $e, nodes: .nodes}' "${EZ_SUB}/${token}.json"
         done < <(jq -r '.users[] | select(.managed) | [.email, .subToken] | @tsv' "${EZ_STATE}")
     } | jq -sc --arg v "${EZ_VERSION}" --arg wake "$(worker_wake_url)" --argjson c "${conflicts}" \
-        --argjson usage "$(jq -c .total "${EZ_USAGE}" 2>/dev/null || printf '{}')" --argjson up "$(worker_upgrade_report)" \
-        '{version: $v, wake: $wake, users: ., conflicts: $c, usage: $usage, upgrade: $up}'
+        --argjson usage "$(jq -c .total "${EZ_USAGE}" 2>/dev/null || printf '{}')" --argjson up "$(worker_upgrade_report)" --arg shared "${shared}" \
+        '{version: $v, wake: $wake, users: ., conflicts: $c, usage: ($usage | del(.[$shared])), upgrade: $up}
+         + (if $usage[$shared] then {shared: $usage[$shared]} else {} end)'
 }
 
 # 按名单增删由 Worker 管理的用户。$1 是邮箱数组（JSON）
@@ -326,6 +340,7 @@ worker_sync_once() {
             # 重名的用户有变化时再上报一次，让管理页面能显示
             [[ "${conflicts}" == "$(jq -c .conflicts "${body}")" ]] || continue
             rm -f "${body}"
+            worker_shared_set "$(jq -r '.shared // "" | strings' <<<"${resp}")"
             EZ_UPGRADE_ID=$(jq -r '.upgrade // "" | strings' <<<"${resp}")
             return 0
         fi

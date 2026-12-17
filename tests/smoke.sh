@@ -301,14 +301,15 @@ check "重新生成后配置有效" xray_ok
 echo "与 Worker 同步用户"
 if command -v node >/dev/null 2>&1 && node -e 'require("node:sqlite")' 2>/dev/null; then
     cp "${S}" "${R}/worker.before"
-    ADMIN_PASSWORD=pw node "${HERE}/extras/worker/dev.mjs" 0 >"${R}/worker.log" 2>/dev/null &
+    share=$(jq -r '.users[0].subToken' "${S}")
+    CONFIG="{\"servers\":[{\"id\":\"s1\",\"name\":\"测试\",\"url\":\"https://test.example.com/s/${share}/json\"}],\"subs\":[{\"id\":\"c1\",\"name\":\"共用\",\"token\":\"$(printf '%032d' 1)\",\"protocols\":null,\"servers\":null}]}" \
+        ADMIN_PASSWORD=pw node "${HERE}/extras/worker/dev.mjs" 0 >"${R}/worker.log" 2>/dev/null &
     worker_pid=$!
     for _ in $(seq 50); do [[ -s "${R}/worker.log" ]] && break; sleep 0.2; done
     W=$(sed -n 's#/admin$##p' "${R}/worker.log")
     adm() { curl -s -u "admin:pw" -H 'X-Requested-With: easyxray' -H 'Content-Type: application/json' -d "$2" "${W}/admin/api/$1"; }
     wstate() { curl -s -u "admin:pw" "${W}/admin/api/state" | jq -e "$@"; }
     managed() { jq -c '[.users[] | select(.managed) | .email] | sort' "${S}"; }
-    adm server-add '{"name":"测试","url":"https://test.example.com/s/00000000000000000000000000000000/json"}' >/dev/null
     sid=$(wstate -r '.servers[0].id')
     wkey=$(adm agent-key "{\"id\":\"${sid}\"}" | jq -r .key)
     check "没有接入时配置里没有本机接口和唤醒地址" bash -c "! grep -q '\"api\"' ${C} && ! grep -q easyxray_wake ${R}/etc/nginx/conf.d/easyxray.conf"
@@ -331,19 +332,20 @@ if command -v node >/dev/null 2>&1 && node -e 'require("node:sqlite")' 2>/dev/nu
     check "删除用户或其他修改时不走在线添加" bash -c "$(declare -f added); HERE=${HERE}; ! added ${C} ${R}/old.json && jq '.log.loglevel = \"debug\"' ${C} >${R}/other.json && ! added ${R}/old.json ${R}/other.json"
     # 用量：模拟 Xray 的计数，包括重启后从 0 开始
     export EZ_TEST_STATS="${R}/stats.json"
-    stats() { printf '{"run":"%s","users":{"wang@xray.fake":{"up":%s,"down":%s},"li@xray.fake":{"up":7},"%s":{"up":999}}}' "$1" "$2" "$3" "$(jq -r '.users[0].email' "${S}")" >"${EZ_TEST_STATS}"; }
+    stats() { printf '{"run":"%s","users":{"wang@xray.fake":{"up":%s,"down":%s},"li@xray.fake":{"up":7},"%s":{"up":%s},"%s":{"up":999}}}' "$1" "$2" "$3" "$(jq -r '.users[0].email' "${S}")" "$2" other@xray.fake >"${EZ_TEST_STATS}"; }
     usage() { jq -ce ".total[\"wang@xray.fake\"] | [.up, .down] == $1" "${R}/etc/easyxray/usage.json"; }
     used() { wstate ".users[] | select(.name == \"$1\") | .usage.total == $2"; }
     stats r1 100 200
     x worker sync >/dev/null 2>&1
     x worker sync >/dev/null 2>&1
     check "用量累计并上报，重复同步不重复计算" bash -c "$(declare -f usage); R=${R}; usage '[100,200]'"
-    check "Worker 显示用量，本机自己的用户不统计" bash -c "$(declare -f wstate used); W=${W}; used wang 300 && used li 7 && jq -e '.total | length == 2' ${R}/etc/easyxray/usage.json"
+    check "Worker 显示用量，其他用户不统计" bash -c "$(declare -f wstate used); W=${W}; used wang 300 && used li 7 && jq -e '.total | length == 3 and (has(\"other@xray.fake\") | not)' ${R}/etc/easyxray/usage.json"
+    check "共用账户的用量单独统计" wstate ".sharedUsage.total == 100"
     stats r1 150 200
     x apply >/dev/null 2>&1
     stats r2 10 20
     x worker sync >/dev/null 2>&1
-    check "重启前先保存用量，重启后继续累加" bash -c "$(declare -f usage wstate used); R=${R}; W=${W}; usage '[160,220]' && used wang 380"
+    check "重启前先保存用量，重启后继续累加" bash -c "$(declare -f usage wstate used); R=${R}; W=${W}; usage '[160,220]' && used wang 380 && wstate '.sharedUsage.total == 160'"
     cp "${R}/etc/easyxray/usage.json" "${R}/usage.ok"
     printf '{"run":' >"${R}/etc/easyxray/usage.json"
     x worker save-usage >/dev/null 2>&1
@@ -384,6 +386,10 @@ if command -v node >/dev/null 2>&1 && node -e 'require("node:sqlite")' 2>/dev/nu
     adm user-del "{\"id\":\"${uid}\"}" >/dev/null
     x worker sync >/dev/null 2>&1
     check "删除的用户上报后清理用量" jq -e '.total | has("li@xray.fake") | not' "${R}/etc/easyxray/usage.json"
+    adm sub-del '{"id":"c1"}' >/dev/null
+    x worker sync >/dev/null 2>&1
+    x worker sync >/dev/null 2>&1
+    check "没有共用订阅后不再统计共用账户" bash -c "jq -e '.worker.shared == null' ${S} && jq -e '.total | keys == [\"wang@xray.fake\"]' ${R}/etc/easyxray/usage.json"
     check "Worker 上删除后本机也删除" test "$(managed)" == '["wang@xray.fake"]'
     x user add local@xray.fake >/dev/null 2>&1
     adm user-add "{\"name\":\"local\",\"servers\":[\"${sid}\"]}" >/dev/null
