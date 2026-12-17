@@ -982,6 +982,7 @@ async function state(env, url) {
   const targets = await checkTargets(env);
   for (const [id, a] of Object.entries(agents)) {
     a.outdated = Boolean(all.latest && a.joined && newer(all.latest.version, a.version));
+    a.countsShared = a.joined && !newer('1.0.1', a.version); // 1.0.1 起能统计共用账户
     a.protocols = targets[id] ? [...new Set(targets[id].nodes.map((n) => n.protocol))] : [];
   }
   // 共用节点的状态，不再用到时为 null
@@ -1692,12 +1693,13 @@ async function joinDialog(s) {
 function viewSubs() {
   const u = S.sharedUsage;
   const sources = S.servers.filter((s) => s.url);
-  const missing = sources.filter((s) => !u.servers[s.id]).map((s) => s.name);
+  const counted = sources.filter((s) => u.servers[s.id] || (S.agents[s.id] && S.agents[s.id].countsShared));
+  const missing = sources.filter((s) => !counted.includes(s)).map((s) => s.name);
   return [
     head('这些订阅共用每台服务器上的同一个账户，不能分别统计和停用。转为用户后有独立的凭据，订阅地址不变。', btn('刷新用量', () => act('users-sync', {}, '正在从服务器读取…').then((r) => r && watch(3)))),
     el('section', { class: 'panel' },
       el('h2', {}, '共用账户的用量'),
-      usageTable({ servers: sources.map((s) => s.id).filter((id) => u.servers[id]), usage: u }),
+      usageTable({ servers: counted.map((s) => s.id), usage: u }),
       missing.length ? el('div', { class: 'hint' }, '还没有统计：' + missing.join('、') + '。服务器接入并升级到最新版本后开始统计。') : null),
     el('div', { class: 'list' }, S.subs.map((sub) => item(
       sub.id, sub.name, '', (sub.servers ? sub.servers.map(serverName).join('、') || '没有服务器' : '全部服务器') + ' · ' + protoText(sub.protocols), sub.convert ? tag('warn', '正在转换') : null,

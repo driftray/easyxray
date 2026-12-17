@@ -484,6 +484,7 @@ console.log('共用账户的用量、接入后的检查');
   await sync(k1, 'a.example.com', { shared: { epoch: 'e', up: 15, down: 20 } });
   let g = await gs();
   check('共用账户的用量单独统计，不算作用户', g.sharedUsage.total === 35 && g.sharedUsage.today === 35 && g.sharedUsage.servers.x1.total === 35 && g.users.length === 0);
+  check('能统计共用账户的服务器：已接入且不低于 1.0.1', g.agents.x1.countsShared && (await sync(k2, 'n.example.com', { version: '1.0.0' })).ok && !(await gs()).agents[nid].countsShared);
   check('用户不能冒用共用账户的名字', (await p('user-add', { name: '_shared', servers: ['x1'] })).error.includes('用户名'));
   check('接入后有域名', g.agents[nid].host === 'n.example.com');
   const run = () => worker.scheduled({}, e, ctx);
