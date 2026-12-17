@@ -237,6 +237,7 @@ cmd_install() {
     cmd_protocol_list
     warn "请在云服务商的安全组里放行：$(cloud_ports | sort -u | tr '\n' ' ')"
     cmd_sub "${email}"
+    no_domain || worker_joined || info "有多台服务器时，可以用合并订阅的 Worker 统一管理用户和用量：菜单「2 用户管理 → 3 接入 Worker」"
 }
 
 # 安装时设置 Hysteria2 带宽：$1=「上行,下行」或 test。测速失败不影响安装
@@ -991,6 +992,20 @@ menu_sub() {
     ui_pause
 }
 
+# 粘贴管理页面上的整条命令，或者只粘贴地址和密钥
+menu_worker_join() {
+    local line
+    ui_row "在 Worker 的管理页面打开「服务器」，点这台服务器的「接入」，把显示的命令粘贴到这里"
+    ui_row "${C_DIM}还没有部署 Worker：https://github.com/${EZ_REPO}/tree/main/extras/worker${C_RESET}"
+    line=$(ui_ask "命令（回车返回）：")
+    [[ "${line}" =~ (https://[^[:space:]]+)[[:space:]]+([0-9a-f]{64}) ]] || {
+        [[ -z "${line// /}" ]] && return 1
+        warn "没有识别出地址和密钥，请复制完整的命令"
+        return 0
+    }
+    (cmd_worker join "${BASH_REMATCH[1]}" "${BASH_REMATCH[2]}")
+}
+
 menu_users() {
     local emails=() i idx
     mapfile -t emails < <(jq -r '.users[].email' "${EZ_STATE}")
@@ -1004,7 +1019,12 @@ menu_users() {
     ui_rule
     worker_joined && ui_row "${C_DIM}Worker $(state_get .worker.url)，最近同步：$(worker_last_sync)${C_RESET}"
     ui_menu 1 "添加用户" 2 "删除用户"
-    if worker_joined; then ui_menu 3 "立即同步" 4 "退出 Worker"; fi
+    if worker_joined; then
+        ui_menu 3 "立即同步" 4 "退出 Worker"
+        ui_row "${C_DIM}在这里添加的用户只在这台服务器上，多台服务器共用的用户在 Worker 的管理页面添加${C_RESET}"
+    elif ! no_domain; then
+        ui_menu 3 "接入 Worker，统一管理多台服务器的用户" "" ""
+    fi
     ui_menu 0 "返回" "" ""
     ui_bottom
     case "$(ui_ask "请选择：")" in
@@ -1014,7 +1034,15 @@ menu_users() {
         confirm "确认删除 ${emails[$idx]}" || return 0
         (cmd_user del "${emails[$idx]}")
         ;;
-    3) worker_joined || return 0; (cmd_worker sync) ;;
+    3)
+        if worker_joined; then
+            (cmd_worker sync)
+        elif no_domain; then
+            return 0
+        else
+            menu_worker_join || return 0
+        fi
+        ;;
     4)
         worker_joined || return 0
         confirm "退出后不再同步，Worker 添加的用户保留在这台服务器上，确认退出" || return 0

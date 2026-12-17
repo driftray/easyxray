@@ -325,5 +325,105 @@ check('删除用户后唤醒服务器', (await settle()).join() === wakeB && (aw
 await post('server-del', { id: uid });
 check('删除服务器后它的密钥失效', (await agentCall('/agent/ping', ukey)).status === 401);
 
+console.log('用量、到期与订阅转换');
+const realNow = Date.now;
+let clock = Date.parse('2026-12-30T15:00:00Z'); // 北京时间 12-30 23:00
+Date.now = () => clock;
+const GB = 1024 ** 3;
+const userNamed = async (n) => (await getState()).users.find((u) => u.name === n);
+await post('user-del', { id: (await userNamed('local')).id });
+const kkey = newKey; // 还接入着的「日本」
+machine[kkey] = [];
+hosts[kkey] = hosts[jkey];
+await post('user-add', { name: 'chen', note: '小陈', servers: [jid] });
+await settle();
+await syncAgent(kkey);
+const use = (up, down, epoch = 'e1') => report(kkey, { usage: { 'chen@xray.fake': { epoch, up, down }, 'nobody@xray.fake': { epoch, up: 5, down: 5 } } });
+await use(1 * GB, 2 * GB);
+let cu = (await userNamed('chen')).usage;
+check('首次上报计入今天、本月和累计', cu.today === 3 * GB && cu.month === 3 * GB && cu.total === 3 * GB && cu.servers[jid].total === 3 * GB && cu.usedAt === clock);
+const w2 = env.DB.writes;
+await use(1 * GB, 2 * GB);
+check('重复上报不重复计算，也不多写', (await userNamed('chen')).usage.total === 3 * GB && env.DB.writes === w2 + 1);
+await use(1 * GB, 4 * GB);
+check('只加新增的部分', (await userNamed('chen')).usage.total === 5 * GB);
+clock += 2 * 3600 * 1000; // 12-31 01:00
+await use(2 * GB, 4 * GB);
+cu = (await userNamed('chen')).usage;
+check('过了北京时间零点算到新的一天', cu.today === 1 * GB && cu.month === 6 * GB);
+await use(0.5 * GB, 0, 'e2');
+check('服务器计数重新开始时累计值继续增加', (await userNamed('chen')).usage.total === 6.5 * GB);
+await use(-1, 'x');
+await report(kkey, { usage: 'bad' });
+check('不正常的用量数据被忽略', (await userNamed('chen')).usage.total === 6.5 * GB);
+const info = (await req('/s/' + (await userNamed('chen')).token)).headers.get('subscription-userinfo');
+check('订阅带本月用量，不限期时没有到期时间', info === 'upload=' + 2.5 * GB + '; download=' + 4 * GB + '; total=0');
+clock += 24 * 3600 * 1000; // 2027-01-01 01:00
+cu = (await userNamed('chen')).usage;
+check('新的一月从零开始，累计不变', cu.month === 0 && cu.total === 6.5 * GB);
+
+const chen = await userNamed('chen');
+const setExpiry = (expires) => post('user-update', { id: chen.id, note: '小陈', protocols: null, servers: [jid], expires });
+check('到期日格式不对时拒绝', (await setExpiry('2027-02-30')).status === 400 && (await setExpiry('abc')).status === 400);
+await setExpiry('2027-01-10');
+await settle();
+check('到期时间是当天结束（北京时间）', (await userNamed('chen')).expires === '2027-01-10' && (await userNamed('chen')).expiresAt === Date.parse('2027-01-10T16:00:00Z'));
+check('订阅带到期时间', (await req('/s/' + chen.token)).headers.get('subscription-userinfo').endsWith('expire=' + Date.parse('2027-01-10T16:00:00Z') / 1000));
+sent.length = 0;
+await cron();
+check('离到期还早时不提醒', sent.length === 0);
+clock = Date.parse('2027-01-08T00:00:00Z');
+await cron();
+await cron();
+check('到期前 3 天提醒一次', sent.length === 1 && sent[0].text.includes('小陈（chen） 将在 2027-01-10 到期'));
+clock = Date.parse('2027-01-10T15:59:00Z');
+check('到期当天还能用', (await req('/s/' + chen.token)).status === 200);
+clock = Date.parse('2027-01-10T16:01:00Z');
+await settle();
+await cron();
+await cron();
+check('到期后提醒一次，并唤醒服务器删除用户', sent.length === 2 && sent[1].text.includes('已到期') && woken.splice(0).includes(wakeA));
+check('到期后订阅返回 403，名单里没有这个用户', (await req('/s/' + chen.token)).status === 403 && (await syncAgent(kkey)).length === 0 && !(await getState()).agents[jid].pending);
+await setExpiry('2027-02-10');
+check('延长到期日后唤醒服务器重新建用户', (await settle()).join() === wakeA && (await syncAgent(kkey)).join() === 'chen@xray.fake' && (await req('/s/' + chen.token)).status === 200);
+await cron();
+check('延长后重新计算提醒', sent.length === 2);
+await setExpiry('');
+check('可以改回不限期', (await userNamed('chen')).expires === '' && (await userNamed('chen')).expiresAt === 0);
+
+await settle();
+await post('sub-add', { name: '朋友', protocols: ['reality-vision', 'hysteria2'], servers: null });
+const friend = (await getState()).subs.find((s) => s.name === '朋友');
+const linksOf = async (tk) => decode(await (await req('/s/' + tk)).text()).trim().split('\n');
+const shared = await linksOf(friend.token);
+check('转换时用户名也要合法且不重名', (await post('user-from-sub', { id: friend.id, name: '朋友' })).status === 400 && (await post('user-from-sub', { id: friend.id, name: 'chen' })).status === 400);
+await post('server-add', { name: '美国', url: ub });
+check('有服务器没接入时不能转换，并说明是哪台', (await (await post('user-from-sub', { id: friend.id, name: 'friend' })).json()).error.includes('美国'));
+await post('server-del', { id: (await getState()).servers.find((s) => s.name === '美国').id });
+await post('user-from-sub', { id: friend.id, name: 'friend' });
+check('转换后唤醒服务器', (await settle()).join() === wakeA);
+check('建好之前原地址继续用共用节点', (await linksOf(friend.token)).join() === shared.join() && (await getState()).subs.some((s) => s.convert));
+check('转换中不能修改或重置', (await post('sub-token', { id: friend.id })).status === 400);
+// 用不同的凭据，分清两种节点
+const own = { email: 'friend@xray.fake', nodes: sampleNodes('friend', 'a.example.com').nodes.map((n) => ({ ...n, link: n.link.replace('://u@', '://own@') })) };
+await report(kkey, { users: [own, { email: 'chen@xray.fake', nodes: [] }] });
+const after = await linksOf(friend.token);
+check('建好之后同一个地址换成独立凭据，协议限制不变', after.length === 2 && after.every((l) => l.includes('://own@')));
+st = await getState();
+check('转换完成后从共用订阅里移走，用户沿用原地址', !st.subs.some((s) => s.name === '朋友') && st.users.find((u) => u.name === 'friend').token === friend.token && (await linksOf(friend.token)).length === 2);
+await post('sub-add', { name: '临时', protocols: null, servers: null });
+const tmp = (await getState()).subs.find((s) => s.name === '临时');
+await post('user-from-sub', { id: tmp.id, name: 'tmp' });
+await post('user-del', { id: (await userNamed('tmp')).id });
+check('没转换完就删除用户时，恢复成普通的共用订阅', !(await getState()).subs.find((s) => s.name === '临时').convert && (await req('/s/' + tmp.token)).status === 200);
+await post('user-del', { id: chen.id });
+await post('user-add', { name: 'chen', servers: [jid] });
+await use(1 * GB, 0, 'e2');
+check('删除后重建同名用户，不算以前的用量', (await userNamed('chen')).usage.total === 0.5 * GB);
+clock += 500 * 24 * 3600 * 1000;
+await cron();
+check('很久以前的每日用量会清理，累计保留', env.DB.sql.prepare('SELECT COUNT(*) AS n FROM usage_daily').get().n === 0 && (await userNamed('chen')).usage.total === 0.5 * GB);
+Date.now = realNow;
+
 console.log('\n通过 ' + pass + '，失败 ' + fail);
 process.exit(fail === 0 ? 0 : 1);

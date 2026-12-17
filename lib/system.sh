@@ -151,6 +151,8 @@ fix_permissions() {
 }
 
 xray_restart() {
+    # 重启后统计清零，先把用量存下来
+    worker_joined && worker_usage_collect
     no_system && return 0
     systemctl restart easyxray
 }

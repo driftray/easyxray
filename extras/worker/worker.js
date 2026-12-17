@@ -6,7 +6,7 @@
 //
 // 需要的绑定：KV 命名空间，变量名 EZX（保存配置和各服务器最近一次拉到的节点）；加密变量 ADMIN_PASSWORD。
 // 可选：Cron 触发器（每 5 分钟）检查服务器、刷新节点；加密变量 TELEGRAM_BOT_TOKEN 用来发掉线通知；
-// D1 数据库，变量名 DB：统一管理用户。在页面上添加用户、勾选服务器，接入的服务器自动建好同名用户，并把节点报上来（/agent/）。
+// D1 数据库，变量名 DB：统一管理用户。在页面上添加用户、勾选服务器，接入的服务器自动建好同名用户，并把节点和用量报上来（/agent/）。
 // 部署方法见同目录的 README.md。
 
 const PROTOCOLS = [
@@ -36,7 +36,7 @@ export default {
     }
   },
   async scheduled(event, env, ctx) {
-    await Promise.all([monitor(env), wakeBehind(env)]);
+    await Promise.all([monitor(env), maintainUsers(env)]);
   },
 };
 
@@ -150,14 +150,25 @@ async function saveNodes(env, server, old, got) {
 // ---------- 用户与服务器同步（D1） ----------
 //
 // users 用户，user_servers 用户在哪些服务器上，agents 接入的服务器，user_nodes 服务器报上来的节点。
+// usage_last 每台服务器最近报上来的累计值，usage_daily 每天的用量（北京时间）。
 // 服务器实际有的用户（agents.reported）和应有的不同，就是还没同步，定时任务会再唤醒它。
 
 const SCHEMA = [
-  'CREATE TABLE IF NOT EXISTS users (id TEXT PRIMARY KEY, name TEXT NOT NULL UNIQUE, note TEXT NOT NULL, token TEXT NOT NULL UNIQUE, enabled INTEGER NOT NULL, protocols TEXT, created_at INTEGER NOT NULL)',
+  "CREATE TABLE IF NOT EXISTS users (id TEXT PRIMARY KEY, name TEXT NOT NULL UNIQUE, note TEXT NOT NULL, token TEXT NOT NULL UNIQUE, enabled INTEGER NOT NULL, protocols TEXT, expires_at INTEGER, reminded TEXT NOT NULL DEFAULT '', created_at INTEGER NOT NULL)",
   'CREATE TABLE IF NOT EXISTS user_servers (user_id TEXT NOT NULL, server_id TEXT NOT NULL, PRIMARY KEY (user_id, server_id))',
   "CREATE TABLE IF NOT EXISTS agents (server_id TEXT PRIMARY KEY, key_hash TEXT NOT NULL UNIQUE, wake_url TEXT NOT NULL DEFAULT '', reported TEXT NOT NULL DEFAULT '[]', conflicts TEXT NOT NULL DEFAULT '[]', version TEXT NOT NULL DEFAULT '', last_seen INTEGER NOT NULL DEFAULT 0)",
   'CREATE TABLE IF NOT EXISTS user_nodes (server_id TEXT NOT NULL, name TEXT NOT NULL, nodes TEXT NOT NULL, updated_at INTEGER NOT NULL, PRIMARY KEY (server_id, name))',
+  'CREATE TABLE IF NOT EXISTS usage_last (server_id TEXT NOT NULL, name TEXT NOT NULL, user_id TEXT NOT NULL, epoch TEXT NOT NULL, up INTEGER NOT NULL, down INTEGER NOT NULL, total_up INTEGER NOT NULL, total_down INTEGER NOT NULL, used_at INTEGER NOT NULL, PRIMARY KEY (server_id, name))',
+  'CREATE TABLE IF NOT EXISTS usage_daily (day TEXT NOT NULL, user_id TEXT NOT NULL, server_id TEXT NOT NULL, up INTEGER NOT NULL, down INTEGER NOT NULL, PRIMARY KEY (day, user_id, server_id))',
 ];
+const DAY_MS = 24 * 60 * 60 * 1000;
+const KEEP_DAYS = 400; // 每天的用量保留多久，累计值一直保留
+const REMIND_MS = 3 * DAY_MS; // 到期前多久提醒
+// 没有停用也没有到期的用户；绑定参数是当前时间
+const ACTIVE = 'u.enabled = 1 AND (u.expires_at IS NULL OR u.expires_at > ?)';
+
+// 毫秒时间对应的北京时间日期 YYYY-MM-DD
+const dayOf = (ms) => new Date(ms + 8 * 60 * 60 * 1000).toISOString().slice(0, 10);
 const ready = new WeakMap();
 
 // 建表只在每个实例第一次用到时执行；失败时下次重试
@@ -181,7 +192,7 @@ async function sha256Hex(s) {
 
 // 一台服务器上应有的用户名
 async function wantedUsers(d, serverId) {
-  const r = await rows(d.prepare('SELECT u.name FROM users u JOIN user_servers s ON s.user_id = u.id WHERE s.server_id = ? AND u.enabled = 1 ORDER BY u.name').bind(serverId));
+  const r = await rows(d.prepare('SELECT u.name FROM users u JOIN user_servers s ON s.user_id = u.id WHERE s.server_id = ? AND ' + ACTIVE + ' ORDER BY u.name').bind(serverId, Date.now()));
   return r.map((x) => x.name);
 }
 
@@ -226,11 +237,69 @@ async function agent(req, env, path) {
     if (old.get(name) !== nodes) batch.push(d.prepare('INSERT OR REPLACE INTO user_nodes (server_id, name, nodes, updated_at) VALUES (?, ?, ?, ?)').bind(a.server_id, name, nodes, now));
   }
   for (const name of old.keys()) if (!reported.has(name)) batch.push(d.prepare('DELETE FROM user_nodes WHERE server_id = ? AND name = ?').bind(a.server_id, name));
+  batch.push(...(await usageWrites(d, a.server_id, body.usage, userName, now)));
   await d.batch(batch);
   return json({ ok: true, users: (await wantedUsers(d, a.server_id)).map((n) => n + USER_DOMAIN) });
 }
 
-// 通知服务器来同步。请求里不带任何内容；失败也不要紧，定时任务会再试，服务器每小时也会自己来
+// 服务器报上来的是累计值，和上次的差就是新增的用量，所以重复上报、漏报一次都不会算错。
+// epoch 变了说明服务器上的计数从 0 重新开始。返回要执行的写入
+async function usageWrites(d, serverId, usage, userName, now) {
+  if (!usage || typeof usage !== 'object') return [];
+  const ids = new Map((await rows(d.prepare('SELECT id, name FROM users'))).map((u) => [u.name, u.id]));
+  const last = new Map((await rows(d.prepare('SELECT * FROM usage_last WHERE server_id = ?').bind(serverId))).map((x) => [x.name, x]));
+  const valid = (n) => Number.isSafeInteger(n) && n >= 0;
+  const out = [];
+  for (const [email, u] of Object.entries(usage)) {
+    const name = userName(email);
+    const id = ids.get(name);
+    if (!id || !u || !valid(u.up) || !valid(u.down) || typeof u.epoch !== 'string' || u.epoch.length > 32) continue;
+    const old = last.get(name);
+    const same = old && old.epoch === u.epoch;
+    const up = Math.max(0, same ? u.up - old.up : u.up);
+    const down = Math.max(0, same ? u.down - old.down : u.down);
+    if (same && old.user_id === id && up + down === 0) continue;
+    const mine = old && old.user_id === id ? old : { total_up: 0, total_down: 0, used_at: 0 };
+    out.push(
+      d
+        .prepare('INSERT OR REPLACE INTO usage_last (server_id, name, user_id, epoch, up, down, total_up, total_down, used_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)')
+        .bind(serverId, name, id, u.epoch, u.up, u.down, mine.total_up + up, mine.total_down + down, up + down > 0 ? now : mine.used_at),
+    );
+    if (up + down > 0) {
+      out.push(
+        d
+          .prepare('INSERT INTO usage_daily (day, user_id, server_id, up, down) VALUES (?, ?, ?, ?, ?) ON CONFLICT (day, user_id, server_id) DO UPDATE SET up = up + excluded.up, down = down + excluded.down')
+          .bind(dayOf(now), id, serverId, up, down),
+      );
+    }
+  }
+  return out;
+}
+
+// 各用户的用量（上传 + 下载，字节）：{ 用户 id: { today, month, total, usedAt, servers: { 服务器 id: { today, month, total } } } }
+async function usageSummary(d) {
+  const out = {};
+  const today = dayOf(Date.now());
+  const add = (userId, serverId, part) => {
+    const u = (out[userId] = out[userId] || { today: 0, month: 0, total: 0, usedAt: 0, servers: {} });
+    const s = (u.servers[serverId] = u.servers[serverId] || { today: 0, month: 0, total: 0 });
+    for (const [k, v] of Object.entries(part)) {
+      u[k] += v;
+      s[k] += v;
+    }
+    return u;
+  };
+  for (const r of await rows(d.prepare('SELECT user_id, server_id, SUM(up + down) AS month, SUM(CASE WHEN day = ? THEN up + down ELSE 0 END) AS today FROM usage_daily WHERE day >= ? GROUP BY user_id, server_id').bind(today, today.slice(0, 8) + '01'))) {
+    add(r.user_id, r.server_id, { today: r.today, month: r.month });
+  }
+  for (const r of await rows(d.prepare('SELECT user_id, server_id, total_up + total_down AS total, used_at FROM usage_last'))) {
+    const u = add(r.user_id, r.server_id, { total: r.total });
+    u.usedAt = Math.max(u.usedAt, r.used_at);
+  }
+  return out;
+}
+
+// 通知服务器来同步。请求里不带任何内容；失败也不要紧，定时任务会再试，服务器每 10 分钟也会自己来
 async function wake(env, serverIds) {
   const d = await db(env);
   const agents = (await rows(d.prepare("SELECT server_id, wake_url FROM agents WHERE wake_url != ''"))).filter((a) => serverIds.includes(a.server_id));
@@ -244,7 +313,7 @@ async function wake(env, serverIds) {
 // 各台接入的服务器是否已经同步：{ 服务器 id: { pending, conflicts, lastSeen, version, joined } }
 async function agentStates(d) {
   const wanted = {};
-  for (const r of await rows(d.prepare('SELECT s.server_id, u.name FROM users u JOIN user_servers s ON s.user_id = u.id WHERE u.enabled = 1'))) {
+  for (const r of await rows(d.prepare('SELECT s.server_id, u.name FROM users u JOIN user_servers s ON s.user_id = u.id WHERE ' + ACTIVE).bind(Date.now()))) {
     (wanted[r.server_id] = wanted[r.server_id] || []).push(r.name);
   }
   const out = {};
@@ -256,11 +325,51 @@ async function agentStates(d) {
   return out;
 }
 
-async function wakeBehind(env) {
+// 定时任务：唤醒没有同步的服务器（包括有用户刚到期的）、完成订阅转换、提醒到期、清理很久以前的用量
+async function maintainUsers(env) {
   if (!env.DB) return;
-  const states = await agentStates(await db(env));
+  const d = await db(env);
+  const states = await agentStates(d);
   const behind = Object.keys(states).filter((id) => states[id].pending);
   if (behind.length) await wake(env, behind);
+  const cfg = await loadConfig(env);
+  await finishConversions(env, d, cfg);
+  await remindExpiry(env, d, cfg);
+  await d.prepare('DELETE FROM usage_daily WHERE day < ?').bind(dayOf(Date.now() - KEEP_DAYS * DAY_MS)).run();
+}
+
+// 到期前 3 天和到期时各提醒一次，修改到期日后重新计算
+async function remindExpiry(env, d, cfg) {
+  if (!cfg.notify.enabled || !cfg.notify.chatId || !env.TELEGRAM_BOT_TOKEN) return;
+  const now = Date.now();
+  for (const u of await rows(d.prepare('SELECT id, name, note, expires_at, reminded FROM users WHERE enabled = 1 AND expires_at < ?').bind(now + REMIND_MS))) {
+    const stage = u.expires_at <= now ? 'expired' : 'soon';
+    if (u.reminded === stage) continue;
+    const who = u.note ? u.note + '（' + u.name + '）' : u.name;
+    const error = await sendTelegram(env, cfg.notify.chatId, stage === 'expired' ? '⛔ ' + who + ' 已到期，已自动停用' : '⏰ ' + who + ' 将在 ' + dayOf(u.expires_at - 1) + ' 到期');
+    if (!error) await d.prepare('UPDATE users SET reminded = ? WHERE id = ?').bind(stage, u.id).run();
+  }
+}
+
+// 用户是否已经在所有选中的服务器上建好
+async function userReady(d, user) {
+  const have = new Set((await rows(d.prepare('SELECT server_id FROM user_nodes WHERE name = ?').bind(user.name))).map((x) => x.server_id));
+  return user.servers.length > 0 && user.servers.every((id) => have.has(id));
+}
+
+// 共用订阅转为用户：用户在各台服务器上建好之前，原地址继续用共用节点；建好之后删掉共用订阅，同一个地址改由用户提供
+async function finishConversions(env, d, cfg) {
+  if (!cfg.subs.some((s) => s.convert)) return;
+  const users = await listUsers(d);
+  const done = new Set();
+  for (const s of cfg.subs) {
+    if (!s.convert) continue;
+    const u = users.find((x) => x.id === s.convert);
+    if (u && (await userReady(d, u))) done.add(s.id);
+  }
+  if (done.size === 0) return;
+  cfg.subs = cfg.subs.filter((s) => !done.has(s.id));
+  await saveConfig(env, cfg);
 }
 
 async function listUsers(d) {
@@ -272,6 +381,9 @@ async function listUsers(d) {
     note: u.note,
     token: u.token,
     enabled: Boolean(u.enabled),
+    expires: u.expires_at ? dayOf(u.expires_at - 1) : '',
+    expiresAt: u.expires_at || 0,
+    active: Boolean(u.enabled) && (!u.expires_at || u.expires_at > Date.now()),
     protocols: u.protocols ? JSON.parse(u.protocols) : null,
     servers: servers[u.id] || [],
   }));
@@ -283,6 +395,30 @@ async function userNodes(env, cfg, user) {
   const saved = new Map((await rows(d.prepare('SELECT server_id, nodes FROM user_nodes WHERE name = ?').bind(user.name))).map((x) => [x.server_id, JSON.parse(x.nodes)]));
   const servers = cfg.servers.filter((s) => user.servers.includes(s.id) && saved.has(s.id));
   return mergeNodes(servers, servers.map((s) => saved.get(s.id)), user.protocols);
+}
+
+// 「2027-01-31」→ 这一天结束的时间（北京时间）；空为不限期。格式不对时返回 NaN
+function parseExpiry(v) {
+  const s = String(v || '').trim();
+  if (!s) return null;
+  const ms = /^\d{4}-\d{2}-\d{2}$/.test(s) ? Date.parse(s + 'T00:00:00+08:00') : NaN;
+  return dayOfSafe(ms) === s ? ms + DAY_MS : NaN;
+}
+const dayOfSafe = (ms) => (Number.isFinite(ms) ? dayOf(ms) : '');
+
+const cleanUserName = (v) => String(v || '').trim().toLowerCase();
+
+async function userNameError(d, name) {
+  if (!/^[a-z0-9][a-z0-9._-]{0,31}$/.test(name)) return '用户名只能用英文字母、数字和 . _ -，最多 32 个字符';
+  if (await d.prepare('SELECT 1 FROM users WHERE name = ?').bind(name).first()) return '已经有同名的用户';
+  return '';
+}
+
+function insertUser(d, u) {
+  return [
+    d.prepare('INSERT INTO users (id, name, note, token, enabled, protocols, expires_at, created_at) VALUES (?, ?, ?, ?, 1, ?, ?, ?)').bind(u.id, u.name, u.note, u.token, u.protocols && JSON.stringify(u.protocols), u.expiresAt, Date.now()),
+    ...u.servers.map((s) => d.prepare('INSERT INTO user_servers (user_id, server_id) VALUES (?, ?)').bind(u.id, s)),
+  ];
 }
 
 async function mutateUsers(env, ctx, cfg, action, b) {
@@ -308,22 +444,23 @@ async function mutateUsers(env, ctx, cfg, action, b) {
       if (protocols && protocols.length === 0) return { error: '至少选择一个协议' };
       if (servers.length === 0) return { error: '至少选择一台已接入的服务器' };
       const note = cleanName(b.note);
-      const batch = [];
-      let id = b.id;
+      const expiresAt = parseExpiry(b.expires);
+      if (Number.isNaN(expiresAt)) return { error: '到期日格式不正确' };
       if (action === 'user-add') {
-        const name = String(b.name || '').trim().toLowerCase();
-        if (!/^[a-z0-9][a-z0-9._-]{0,31}$/.test(name)) return { error: '用户名只能用英文字母、数字和 . _ -，最多 32 个字符' };
-        if (await d.prepare('SELECT 1 FROM users WHERE name = ?').bind(name).first()) return { error: '已经有同名的用户' };
-        id = randomHex(16);
-        batch.push(d.prepare('INSERT INTO users (id, name, note, token, enabled, protocols, created_at) VALUES (?, ?, ?, ?, 1, ?, ?)').bind(id, name, note, randomHex(32), protocols && JSON.stringify(protocols), Date.now()));
-      } else {
-        if (!user) return { error: '没有这个用户' };
-        batch.push(d.prepare('UPDATE users SET note = ?, protocols = ? WHERE id = ?').bind(note, protocols && JSON.stringify(protocols), id));
-        batch.push(d.prepare('DELETE FROM user_servers WHERE user_id = ?').bind(id));
+        const name = cleanUserName(b.name);
+        const error = await userNameError(d, name);
+        if (error) return { error };
+        await d.batch(insertUser(d, { id: randomHex(16), name, note, token: randomHex(32), protocols, servers, expiresAt }));
+        return later(servers);
       }
-      for (const s of servers) batch.push(d.prepare('INSERT INTO user_servers (user_id, server_id) VALUES (?, ?)').bind(id, s));
-      await d.batch(batch);
-      const before = user ? user.servers : [];
+      if (!user) return { error: '没有这个用户' };
+      await d.batch([
+        d.prepare('UPDATE users SET note = ?, protocols = ?, reminded = CASE WHEN expires_at IS ? THEN reminded ELSE \'\' END, expires_at = ? WHERE id = ?').bind(note, protocols && JSON.stringify(protocols), expiresAt, expiresAt, user.id),
+        d.prepare('DELETE FROM user_servers WHERE user_id = ?').bind(user.id),
+        ...servers.map((s) => d.prepare('INSERT INTO user_servers (user_id, server_id) VALUES (?, ?)').bind(user.id, s)),
+      ]);
+      const before = user.servers;
+      if ((user.expiresAt || null) !== expiresAt) return later([...new Set([...before, ...servers])]); // 可能从到期变成有效，或者相反
       return later([...servers.filter((s) => !before.includes(s)), ...before.filter((s) => !servers.includes(s))]);
     }
     case 'user-enable': {
@@ -338,8 +475,33 @@ async function mutateUsers(env, ctx, cfg, action, b) {
     }
     case 'user-del': {
       if (!user) return { error: '没有这个用户' };
-      await d.batch([d.prepare('DELETE FROM users WHERE id = ?').bind(user.id), d.prepare('DELETE FROM user_servers WHERE user_id = ?').bind(user.id)]);
+      // usage_last 留着：以后再建同名用户时，靠它分清哪些用量是以前的
+      await d.batch(['users WHERE id', 'user_servers WHERE user_id', 'usage_daily WHERE user_id'].map((t) => d.prepare('DELETE FROM ' + t + ' = ?').bind(user.id)));
+      const sub = cfg.subs.find((s) => s.convert === user.id);
+      if (sub) {
+        // 还没转换完就删除：恢复成普通的共用订阅
+        delete sub.convert;
+        await saveConfig(env, cfg);
+      }
       return later(user.servers);
+    }
+    case 'user-from-sub': {
+      const sub = cfg.subs.find((s) => s.id === b.id);
+      if (!sub) return { error: '没有这个订阅' };
+      if (sub.convert) return { error: '这个订阅正在转换' };
+      const servers = sub.servers || cfg.servers.map((s) => s.id);
+      if (servers.length === 0) return { error: '这个订阅里没有服务器' };
+      const states = await agentStates(d);
+      const missing = cfg.servers.filter((s) => servers.includes(s.id) && !(states[s.id] && states[s.id].joined)).map((s) => s.name);
+      if (missing.length) return { error: '请先接入这些服务器：' + missing.join('、') };
+      const name = cleanUserName(b.name);
+      const error = await userNameError(d, name);
+      if (error) return { error };
+      const id = randomHex(16);
+      await d.batch(insertUser(d, { id, name, note: sub.name, token: sub.token, protocols: sub.protocols, servers, expiresAt: null }));
+      sub.convert = id;
+      await saveConfig(env, cfg);
+      return later(servers);
     }
     case 'users-sync':
       return later(joined);
@@ -511,14 +673,21 @@ function renameMihomo(snippet, name) {
 async function subscription(env, token, mihomo) {
   if (!env.EZX) return text('Not Found', 404);
   const cfg = await loadConfig(env);
-  const sub = cfg.subs.find((s) => s.token === token);
-  const user = !sub && env.DB ? (await listUsers(await db(env))).find((u) => u.token === token) : null;
+  let sub = cfg.subs.find((s) => s.token === token);
+  let user = null;
+  if (env.DB && (!sub || sub.convert)) {
+    const d = await db(env);
+    user = (await listUsers(d)).find((u) => u.token === token) || null;
+    if (sub && user && (await userReady(d, user))) sub = null;
+    if (sub) user = null;
+  }
   if (!sub && !user) return text('Not Found', 404);
-  if (user && !user.enabled) return text('已停用', 403);
+  if (user && !user.active) return text(user.enabled ? '已到期' : '已停用', 403);
   const nodes = sub ? await collectNodes(env, cfg, sub) : await userNodes(env, cfg, user);
   // 一个节点都没有时返回错误，客户端会保留原来的节点
   if (nodes.length === 0) return text('暂时没有可用的节点', 503);
   const headers = { 'Cache-Control': 'no-store', 'profile-update-interval': '12' };
+  if (user) headers['subscription-userinfo'] = await userInfo(await db(env), user);
   if (!mihomo) {
     return new Response(base64Utf8(nodes.map((n) => n.link).join('\n') + '\n'), {
       headers: { ...headers, 'Content-Type': 'text/plain; charset=utf-8' },
@@ -531,6 +700,12 @@ async function subscription(env, token, mihomo) {
       'Content-Disposition': "attachment; filename*=UTF-8''" + encodeURIComponent(sub ? sub.name : user.note || user.name) + '.yaml',
     },
   });
+}
+
+// 客户端据此显示本月用量和到期日；total=0 表示不限量
+async function userInfo(d, user) {
+  const r = await d.prepare('SELECT COALESCE(SUM(up), 0) AS up, COALESCE(SUM(down), 0) AS down FROM usage_daily WHERE user_id = ? AND day >= ?').bind(user.id, dayOf(Date.now()).slice(0, 8) + '01').first();
+  return 'upload=' + r.up + '; download=' + r.down + '; total=0' + (user.expiresAt ? '; expire=' + Math.floor(user.expiresAt / 1000) : '');
 }
 
 // 策略组：自动选择（延迟最低）、故障切换（按服务器顺序用第一个能连上的）、每台服务器各一个自动选择
@@ -610,7 +785,9 @@ async function state(env, url) {
   const monitorState = (await env.EZX.get('monitor', 'json')) || {};
   const notify = { ...cfg.notify, tokenSet: Boolean(env.TELEGRAM_BOT_TOKEN) };
   const d = env.DB ? await db(env) : null;
-  const users = d ? await listUsers(d) : null;
+  if (d) await finishConversions(env, d, cfg);
+  const usage = d ? await usageSummary(d) : {};
+  const users = d ? (await listUsers(d)).map((u) => ({ ...u, usage: usage[u.id] || { today: 0, month: 0, total: 0, usedAt: 0, servers: {} } })) : null;
   const agents = d ? await agentStates(d) : {};
   return { base: url.origin, protocols: PROTOCOLS, servers: cfg.servers, subs: cfg.subs, status, monitor: monitorState, notify, users, agents };
 }
@@ -683,6 +860,7 @@ async function mutate(env, cfg, action, b) {
       } else {
         const s = cfg.subs.find((x) => x.id === b.id);
         if (!s) return { error: '没有这个订阅' };
+        if (s.convert) return { error: '这个订阅正在转换为用户，完成后再操作' };
         Object.assign(s, { name, protocols, servers });
       }
       await saveConfig(env, cfg);
@@ -697,6 +875,7 @@ async function mutate(env, cfg, action, b) {
     case 'sub-token': {
       const s = cfg.subs.find((x) => x.id === b.id);
       if (!s) return { error: '没有这个订阅' };
+      if (s.convert) return { error: '这个订阅正在转换为用户，完成后再操作' };
       s.token = randomHex(32);
       await saveConfig(env, cfg);
       return { ok: true };
@@ -850,6 +1029,11 @@ const ADMIN_HTML = `<!DOCTYPE html>
   dd { margin: 0; min-width: 0; overflow-wrap: anywhere; }
   dd .tag { margin-right: 16px; color: var(--fg); }
   dd .tag.warn { color: var(--warn); } dd .tag.bad { color: var(--bad); }
+  .use { border-collapse: collapse; width: 100%; max-width: 460px; font-size: 14px; font-variant-numeric: tabular-nums; }
+  .use th { color: var(--dim); font-weight: 400; text-align: right; padding: 0 0 4px 16px; }
+  .use td { text-align: right; padding: 3px 0 3px 16px; border-top: 1px solid var(--line); }
+  .use th:first-child, .use td:first-child { text-align: left; padding-left: 0; }
+  .use tr.all td { font-weight: 600; }
   .copy { display: flex; gap: 10px; align-items: center; }
   .copy code { flex: 1; min-width: 0; }
   code { font: 13px/1.5 var(--mono); overflow-wrap: anywhere; }
@@ -872,6 +1056,7 @@ const ADMIN_HTML = `<!DOCTYPE html>
   fieldset { border: 0; padding: 0; margin: 0 0 16px; min-width: 0; }
   .hint { color: var(--dim); font-size: 13px; margin-top: 5px; }
   input[type=text], input[type=url] { width: 100%; padding: 8px 10px; border: 1px solid var(--line-strong); border-radius: 7px; background: var(--panel); }
+  input[type=date] { padding: 7px 10px; border: 1px solid var(--line-strong); border-radius: 7px; background: var(--panel); min-width: 170px; }
   input:disabled { background: var(--sunk); color: var(--dim); }
   .checks { display: flex; flex-wrap: wrap; gap: 8px; }
   .checks label { display: inline-flex; align-items: center; gap: 7px; padding: 5px 11px; border: 1px solid var(--line-strong); border-radius: 7px; cursor: pointer; font-size: 14px; }
@@ -965,13 +1150,14 @@ async function act(action, body, done) {
 }
 // 修改用户后服务器很快会来同步，过一会儿自动刷新状态，最多 10 次
 let polls = 0;
-function watch() {
+function watch(min) {
   polls = 10;
+  let least = min || 1;
   clearTimeout(watch.t);
   const step = async () => {
     if (polls-- <= 0) return;
     await load().catch(() => {});
-    if (Object.values(S.agents).some((a) => a.joined && a.pending)) watch.t = setTimeout(step, 2500);
+    if (--least > 0 || S.subs.some((x) => x.convert) || Object.values(S.agents).some((a) => a.joined && a.pending)) watch.t = setTimeout(step, 2500);
   };
   watch.t = setTimeout(step, 2500);
 }
@@ -1036,19 +1222,33 @@ function protoTitle(id) { const p = S.protocols.find((x) => x[0] === id); return
 const protoText = (list) => (list ? list.map(protoTitle).join('、') : '全部协议');
 const serverName = (id) => (S.servers.find((x) => x.id === id) || { name: '已删除' }).name;
 
+// 字节数，按 1024 换算
+function size(n) {
+  if (!n) return '0';
+  const units = ['B', 'KB', 'MB', 'GB', 'TB'];
+  let i = 0;
+  while (n >= 1000 && i < 4) { n /= 1024; i++; }
+  return (i < 2 || n >= 100 ? Math.round(n) : n.toFixed(n < 10 ? 2 : 1)) + ' ' + units[i];
+}
+// 离到期还有几天，当天为 0，不限期为 null
+const daysLeft = (u) => (u.expiresAt ? Math.floor((u.expiresAt - Date.now()) / 86400000) : null);
+
 // 用户在一台服务器上的状态：[样式, 文字]
 function userOn(u, id) {
   const a = S.agents[id];
   if (!a || !a.joined) return ['bad', '未接入'];
   if (a.conflicts.includes(u.name)) return ['bad', '同名冲突'];
-  if (a.reported.includes(u.name) !== u.enabled) return ['warn', '等待同步'];
-  return u.enabled ? ['ok', ''] : ['', ''];
+  if (a.reported.includes(u.name) !== u.active) return ['warn', '等待同步'];
+  return u.active ? ['ok', ''] : ['', ''];
 }
 function userState(u) {
   const all = u.servers.map((id) => userOn(u, id));
   if (all.some((x) => x[0] === 'bad')) return tag('bad', '有问题');
   if (all.some((x) => x[0] === 'warn')) return tag('warn', '等待同步');
-  return u.enabled ? tag('ok', '正常') : tag('', '已停用');
+  if (!u.enabled) return tag('', '已停用');
+  if (!u.active) return tag('', '已到期');
+  const left = daysLeft(u);
+  return left !== null && left <= 3 ? tag('warn', left === 0 ? '今天到期' : left + ' 天后到期') : tag('ok', '正常');
 }
 function serverState(s) {
   const st = S.status[s.id];
@@ -1125,14 +1325,17 @@ function viewUsers() {
   const add = btn('添加用户', () => userDialog(null), 'main');
   if (S.users.length === 0) return [empty('还没有用户', '添加后，选中的服务器会自动建好这个用户。', add)];
   return [
-    head('每人一个订阅地址，在每台服务器上有独立的凭据。', btn('全部同步', () => act('users-sync', {}, '已通知所有服务器').then((r) => r && watch())), add),
+    head('本月共用 ' + size(S.users.reduce((n, u) => n + u.usage.month, 0)) + '，今天 ' + size(S.users.reduce((n, u) => n + u.usage.today, 0)) + '（上传加下载）。', btn('刷新用量', () => act('users-sync', {}, '正在从服务器读取…').then((r) => r && watch(3))), add),
     el('div', { class: 'list' }, S.users.map((u) => item(
-      u.id, u.name, u.note, u.servers.map(serverName).join('、') + ' · ' + protoText(u.protocols), userState(u),
+      u.id, u.name, u.note, '本月 ' + size(u.usage.month) + ' · ' + (u.servers.map(serverName).join('、') || '没有服务器') + (u.expires ? ' · ' + u.expires + ' 到期' : ''), userState(u),
       btn('复制订阅', () => copy(S.base + '/s/' + u.token)),
       () => [
         facts([
           ['服务器', u.servers.map((id) => { const [kind, t] = userOn(u, id); return tag(kind, serverName(id) + (t ? '（' + t + '）' : '')); })],
           ['协议', protoText(u.protocols)],
+          ['到期日', u.expires || '不限期'],
+          ['用量', usageTable(u)],
+          ['最近使用', u.usage.usedAt ? ago(u.usage.usedAt) : '还没有使用过'],
           ...subFacts(u.token, u.id),
         ]),
         el('div', { class: 'btns' },
@@ -1146,17 +1349,29 @@ function viewUsers() {
   ];
 }
 
+function usageTable(u) {
+  const ids = [...new Set([...u.servers, ...Object.keys(u.usage.servers)])];
+  const zero = { today: 0, month: 0, total: 0 };
+  const row = (name, x, cls) => el('tr', { class: cls || '' }, el('td', {}, name), el('td', {}, size(x.today)), el('td', {}, size(x.month)), el('td', {}, size(x.total)));
+  return el('table', { class: 'use' },
+    el('tr', {}, ['服务器', '今天', '本月', '累计'].map((t) => el('th', { scope: 'col' }, t))),
+    ids.map((id) => row(serverName(id), u.usage.servers[id] || zero)),
+    ids.length > 1 ? row('合计', u.usage, 'all') : null);
+}
+
 function userDialog(u) {
   const name = el('input', { type: 'text', placeholder: 'xiaowang', value: u ? u.name : '', disabled: Boolean(u), maxlength: 32, autocapitalize: 'off', autocomplete: 'off', spellcheck: 'false' });
   const note = el('input', { type: 'text', placeholder: '小王', value: u ? u.note : '', autocomplete: 'off' });
+  const expires = el('input', { type: 'date', value: u ? u.expires : '' });
   const list = S.servers.filter((s) => S.agents[s.id] && (S.agents[s.id].joined || (u && u.servers.includes(s.id))));
   dialog(u ? '修改用户' : '添加用户', [
     field('用户名', name, u ? '用户名不能修改' : '英文字母、数字和 . _ -'),
     field('备注（可选）', note),
+    field('到期日（可选）', expires, '这一天结束后（北京时间）自动停用，到期前 3 天发 Telegram 提醒。留空为不限期'),
     checks('服务器', list.map((s) => [s.id, s.name]), u ? u.servers : null, 's', list.length < S.servers.length ? '没有接入的服务器不显示，先在「服务器」中接入' : u ? '取消勾选会从那台服务器上删除这个用户' : ''),
     checks('协议', S.protocols, u ? u.protocols : null, 'p', '只影响订阅里列出哪些节点'),
   ], u ? '保存' : '添加', (form) => then(
-    call(u ? 'user-update' : 'user-add', { id: u ? u.id : undefined, name: name.value, note: note.value, servers: picked(form, 's'), protocols: picked(form, 'p', true) })
+    call(u ? 'user-update' : 'user-add', { id: u ? u.id : undefined, name: name.value, note: note.value, expires: expires.value, servers: picked(form, 's'), protocols: picked(form, 'p', true) })
       .then(() => { if (u) delete previews[u.id]; }), u ? '已保存' : '已添加，正在同步到服务器', true));
 }
 
@@ -1233,9 +1448,9 @@ function viewSubs() {
   const add = btn('添加订阅', () => subDialog(null), 'main');
   if (S.subs.length === 0) return [empty('还没有共用订阅', '订阅里的人共用每台服务器上同一个用户的节点。', S.servers.length ? add : null)];
   return [
-    head('订阅里的人共用每台服务器上同一个用户的节点，不能单独停用节点。', add),
+    head('订阅里的人共用每台服务器上同一个用户的节点，不能分别统计用量和停用。', add),
     el('div', { class: 'list' }, S.subs.map((sub) => item(
-      sub.id, sub.name, '', (sub.servers ? sub.servers.map(serverName).join('、') || '没有服务器' : '全部服务器') + ' · ' + protoText(sub.protocols), null,
+      sub.id, sub.name, '', (sub.servers ? sub.servers.map(serverName).join('、') || '没有服务器' : '全部服务器') + ' · ' + protoText(sub.protocols), sub.convert ? tag('warn', '正在转换') : null,
       btn('复制订阅', () => copy(S.base + '/s/' + sub.token)),
       () => [
         facts([
@@ -1243,12 +1458,22 @@ function viewSubs() {
           ['协议', protoText(sub.protocols)],
           ...subFacts(sub.token, sub.id),
         ]),
-        el('div', { class: 'btns' },
+        sub.convert ? el('p', { class: 'hint', style: 'margin:0' }, '正在各台服务器上建立用户。完成前这个地址继续使用共用节点，完成后自动移到「用户」，地址不变。') : el('div', { class: 'btns' },
           btn('修改', () => subDialog(sub)),
+          S.users ? btn('转为用户', () => convertDialog(sub)) : null,
           btn('重置订阅地址', () => ask('重置「' + sub.name + '」的订阅地址？', '旧地址立即失效，需要把新地址发给对方。已经导入的节点不受影响。', '重置', () => then(call('sub-token', { id: sub.id }), '已重置，请把新地址发给对方'))),
           btn('删除', () => ask('删除订阅「' + sub.name + '」？', '对方将无法再更新订阅，已经导入的节点仍然可以使用。', '删除', () => then(call('sub-del', { id: sub.id }), '已删除')), 'danger')),
       ]))),
   ];
+}
+
+function convertDialog(sub) {
+  const name = el('input', { type: 'text', placeholder: 'xiaowang', maxlength: 32, autocapitalize: 'off', autocomplete: 'off', spellcheck: 'false' });
+  dialog('把「' + sub.name + '」转为用户', [
+    el('p', {}, '订阅地址不变，不用重新发给对方。转换后有独立的凭据，可以单独查看用量、停用和设置到期日。'),
+    field('用户名', name, '英文字母、数字和 . _ -'),
+    sub.servers ? null : el('p', {}, '这个订阅包含全部服务器。转换后包含现在的 ' + S.servers.length + ' 台，以后新加的需要手动勾选。'),
+  ], '转换', () => then(call('user-from-sub', { id: sub.id, name: name.value }), '正在转换', true));
 }
 
 function subDialog(sub) {

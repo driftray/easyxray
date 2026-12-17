@@ -249,7 +249,7 @@ mihomo 订阅里的 `easyxray` 策略组可以选：
 
 ### 多服务器合并订阅
 
-用 Cloudflare Worker 把多台服务器的节点合并成一个订阅，每个人一个订阅地址，可以分别限定协议和服务器。每台服务器的 `ezx sub` 会显示一个 JSON 订阅地址（`https://域名/s/令牌/json`），供合并订阅读取。合并后的 mihomo 订阅还可以只在某一台服务器里自动选择。Worker 可以定时检查服务器，掉线和恢复时发 Telegram 通知。服务器接入后，可以在 Worker 的管理页面统一添加、停用和删除用户，自动同步到各台服务器。部署方法见 [extras/worker/README.md](../extras/worker/README.md)。
+用 Cloudflare Worker 把多台服务器的节点合并成一个订阅，每个人一个订阅地址，可以分别限定协议和服务器。每台服务器的 `ezx sub` 会显示一个 JSON 订阅地址（`https://域名/s/令牌/json`），供合并订阅读取。合并后的 mihomo 订阅还可以只在某一台服务器里自动选择。Worker 可以定时检查服务器，掉线和恢复时发 Telegram 通知。服务器接入后，可以在 Worker 的管理页面统一添加、停用和删除用户，自动同步到各台服务器，还可以查看每个人的用量、设置到期日。部署方法见 [extras/worker/README.md](../extras/worker/README.md)。
 
 ### Hysteria2 带宽
 
@@ -310,6 +310,7 @@ Hysteria2 默认使用 BBR，不用填写带宽。丢包率高的线路需要服
 │ 2  k7f3q9x2@xray.fake
 ├────────────────────────────────────────────────────────
 │ 1  添加用户            2  删除用户
+│ 3  接入 Worker，统一管理多台服务器的用户
 │ 0  返回
 ```
 
@@ -317,7 +318,8 @@ Hysteria2 默认使用 BBR，不用填写带宽。丢包率高的线路需要服
 |---|---|
 | 1 添加用户 | 输入邮箱，直接回车则自动生成 `随机前缀@xray.fake`，添加后显示该用户的订阅 |
 | 2 删除用户 | 输入用户编号并确认，该用户从所有协议中删除，订阅地址同时失效。至少保留一个用户 |
-| 3 立即同步 | 接入 Worker 后显示。马上和 Worker 同步一次用户 |
+| 3 接入 Worker | 粘贴 Worker 管理页面上显示的命令，之后在那里统一管理用户。无域名模式不支持 |
+| 3 立即同步 | 接入 Worker 后显示。马上和 Worker 同步一次用户和用量 |
 | 4 退出 Worker | 接入 Worker 后显示。不再同步，Worker 添加的用户保留在这台服务器上 |
 
 由 Worker 添加的用户标有「由 Worker 管理」，只能在 Worker 的管理页面删除。
@@ -550,7 +552,7 @@ ezx uninstall --purge                 # 完全卸载
 | `/etc/nginx/conf.d/easyxray.conf` | 生成的 Nginx 配置 |
 | `/etc/systemd/system/easyxray.service` | Xray 服务 |
 | `/etc/systemd/system/easyxray-geo.timer` | geo 数据每周自动更新 |
-| `/etc/systemd/system/easyxray-worker.*` | 与 Worker 同步用户（接入后才有） |
+| `/etc/systemd/system/easyxray-worker.*` | 与 Worker 同步用户和用量（接入后才有） |
 | `/etc/systemd/system/easyxray-hop.service` | Hysteria2 端口跳跃的转发规则 |
 | `/etc/sysctl.d/99-easyxray.conf` | 内核参数：BBR、关闭 MPTCP |
 | `/root/easyxray-backup-*.tar.gz` | 导出的备份文件 |
