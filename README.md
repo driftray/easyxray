@@ -10,6 +10,8 @@
 
 一条命令安装 · 失败自动回滚 · 网页管理用户和用量
 
+[使用说明](docs/guide.md) · [Telegram 频道](https://t.me/easyxray) · [问题反馈](https://github.com/driftray/easyxray/issues)
+
 </div>
 
 ---
@@ -18,7 +20,7 @@ easyxray 用 Bash 编写，支持 Reality、Hysteria2、XHTTP 等 5 种协议，
 
 可选部署基于 Cloudflare Worker 的管理页面（免费版即可），集中管理一台或多台服务器：用量看板、用户管理、到期日、Telegram 通知、在线升级，以及多服务器合并订阅。
 
-完整说明见 **[使用说明](docs/guide.md)**。
+完整说明见 **[使用说明](docs/guide.md)**。版本发布、重要修复和安全提醒发布在 [Telegram 频道](https://t.me/easyxray)。
 
 ## 特点
 
