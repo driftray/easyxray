@@ -1,0 +1,33 @@
+# 发布正式版本时，把更新说明发到 Telegram 频道。也可以在 Actions 页面手动运行，重新发送某个版本
+name: Telegram
+
+on:
+  release:
+    types: [released]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 版本，例如 v1.2.3
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  announce:
+    if: github.repository == 'driftray/easyxray'
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+
+      - name: 发送
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.event.release.tag_name || inputs.tag }}
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+        run: |
+          [[ "${TAG}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "版本格式不正确"; exit 1; }
+          gh api "repos/${GITHUB_REPOSITORY}/releases/tags/${TAG}" >release.json
+          bash tools/announce.sh @easyxray release.json

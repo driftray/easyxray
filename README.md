@@ -108,6 +108,13 @@ sing-box 内核的客户端目前连不上 Reality，详见[客户端设置](doc
 - [常见问题](docs/guide.md#常见问题)
 - [更新](docs/guide.md#更新) 和 [卸载](docs/guide.md#卸载)
 
+## 交流与反馈
+
+- [Telegram 频道](https://t.me/easyxray)：版本发布、重要修复和安全提醒，使用问题可以在消息下方评论
+- [GitHub Issues](https://github.com/driftray/easyxray/issues)：问题反馈和功能建议
+
+反馈时请说明 easyxray 和系统的版本、操作步骤和完整的错误提示。不要公开订阅地址、分享链接、UUID、私钥和密码。
+
 ## 许可证
 
 [GPL-3.0](LICENSE)

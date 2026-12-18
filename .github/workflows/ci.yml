@@ -38,5 +38,8 @@ jobs:
       - name: 冒烟测试
         run: XRAY=/tmp/xray/xray bash tests/smoke.sh
 
+      - name: 频道推送测试
+        run: bash tests/announce.sh
+
       - name: 合并订阅 Worker 测试
         run: node extras/worker/test.mjs
