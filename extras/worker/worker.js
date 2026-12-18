@@ -13,7 +13,7 @@
 // 部署方法见同目录的 README.md。
 
 // 管理页面自己的版本，和 easyxray 的版本无关。修改时同时改 VERSION 文件，已部署的页面靠它检查新版本
-const WORKER_VERSION = '2.2.0';
+const WORKER_VERSION = '2.2.1';
 const PROTOCOLS = [
   ['reality-vision', 'Reality-Vision'],
   ['hysteria2', 'Hysteria2'],
@@ -322,6 +322,8 @@ async function agent(req, env, ctx, path) {
   const wake = String(body.wake || '');
   const wakeOk = /^https:\/\/[A-Za-z0-9.-]+(:\d+)?\/s\/[0-9a-f]{32}\/wake$/.test(wake);
 
+  const label = server && serverLabel(server, wakeOk ? wake : a.wake_url);
+
   // 只写有变化的内容，节省 D1 写入次数
   const old = new Map((await rows(d.prepare('SELECT name, nodes FROM user_nodes WHERE server_id = ?').bind(a.server_id))).map((x) => [x.name, x.nodes]));
   const now = Date.now();
@@ -340,16 +342,16 @@ async function agent(req, env, ctx, path) {
     // 服务器退出：最后上报一次，然后作废密钥。用户留在服务器上，节点仍然可用，所以继续保留在订阅里
     batch.push(d.prepare("UPDATE agents SET left_at = ?, stale = '', key_hash = 'left:' || server_id, can_upgrade = 0, upgrade_state = '', upgrade_error = '' WHERE server_id = ?").bind(now, a.server_id));
     await d.batch(batch);
-    if (server) ctx.waitUntil(notify(env, cfg, '🟡 ' + server.name + ' 已退出统一管理\n在管理页面添加、停用和删除用户不再影响这台服务器'));
+    if (server) ctx.waitUntil(notify(env, cfg, '🟡 ' + label + ' 已退出统一管理\n在管理页面添加、停用和删除用户不再影响这台服务器'));
     return json({ ok: true });
   }
   await d.batch(batch);
   if (server) {
     const version = String(body.version || '').slice(0, 20);
     const clash = conflicts.filter((n) => !JSON.parse(a.conflicts).includes(n));
-    if (!a.last_seen || a.left_at) ctx.waitUntil(notify(env, cfg, '🟢 ' + server.name + ' 已接入统一管理' + (version ? '\neasyxray ' + version : '')));
-    else if (a.version && version && a.version !== version) ctx.waitUntil(notify(env, cfg, '🔄 ' + server.name + ' 的 easyxray 已更新：' + a.version + ' → ' + version));
-    if (clash.length) ctx.waitUntil(notify(env, cfg, '⚠️ ' + server.name + ' 上已有同名用户，没有添加：' + clash.join('、')));
+    if (!a.last_seen || a.left_at) ctx.waitUntil(notify(env, cfg, '🟢 ' + label + ' 已接入统一管理' + (version ? '\neasyxray ' + version : '')));
+    else if (a.version && version && a.version !== version) ctx.waitUntil(notify(env, cfg, '🔄 ' + label + ' 的 easyxray 已更新：' + a.version + ' → ' + version));
+    if (clash.length) ctx.waitUntil(notify(env, cfg, '⚠️ ' + label + ' 上已有同名用户，没有添加：' + clash.join('、')));
   }
   const upgrade = await upgradeResult(env, ctx, d, cfg, a, up);
   // 告诉服务器哪个用户是共用账户（它的订阅令牌），让它也统计用量
@@ -387,7 +389,8 @@ async function failUpgrade(d, cfg, serverId, error) {
     d.prepare("UPDATE agents SET upgrade_state = 'stopped' WHERE upgrade_state = 'queued'"),
   ]);
   const server = cfg.servers.find((s) => s.id === serverId);
-  return '⚠️ ' + (server ? server.name : serverId) + ' 升级 easyxray 失败\n' + error + (waiting ? '\n后面 ' + waiting + ' 台没有升级' : '');
+  const a = await d.prepare('SELECT wake_url FROM agents WHERE server_id = ?').bind(serverId).first();
+  return '⚠️ ' + (server ? serverLabel(server, a && a.wake_url) : serverId) + ' 升级 easyxray 失败\n' + error + (waiting ? '\n后面 ' + waiting + ' 台没有升级' : '');
 }
 
 // 没有正在升级的服务器时，从排队的里面取下一台，返回它的 id
@@ -572,6 +575,13 @@ async function maintainUsers(env) {
   await d.prepare('DELETE FROM usage_daily WHERE day < ?').bind(dayOf(Date.now() - KEEP_DAYS * DAY_MS, cfg.tz)).run();
 }
 
+// 通知里用「域名（名称）」表示服务器，还不知道域名时只用名称。wakeUrl 是它的唤醒地址
+function serverLabel(server, wakeUrl) {
+  const url = wakeUrl || server.url;
+  const host = url ? new URL(url).hostname : server.name;
+  return host === server.name ? host : host + '（' + server.name + '）';
+}
+
 async function notify(env, cfg, message) {
   if (!cfg.notify.enabled || !cfg.notify.chatId || !env.TELEGRAM_BOT_TOKEN) return '';
   const error = await sendTelegram(env, cfg.notify.chatId, message);
@@ -587,13 +597,13 @@ async function remindStale(env, d, cfg, states) {
     if (!a) continue;
     let next = a.staleNotice;
     if (!a.stale) {
-      if (next === 'alerted' && !a.left && (await notify(env, cfg, '🟢 ' + server.name + ' 已恢复同步'))) continue;
+      if (next === 'alerted' && !a.left && (await notify(env, cfg, '🟢 ' + serverLabel(server, a.host && 'https://' + a.host) + ' 已恢复同步'))) continue;
       next = '';
     } else if (next === '' && !down[server.id]) {
       next = 'waiting';
     } else if (next === 'waiting') {
       if (down[server.id]) next = '';
-      else if (await notify(env, cfg, '🟠 ' + server.name + ' 同步中断\n最近同步：' + localTime(a.lastSeen, cfg.tz) + '\n节点可能仍然可用，但用户的改动不会生效。请在服务器上运行 ezx doctor')) continue;
+      else if (await notify(env, cfg, '🟠 ' + serverLabel(server, a.host && 'https://' + a.host) + ' 同步中断\n最近同步：' + localTime(a.lastSeen, cfg.tz) + '\n节点可能仍然可用，但用户的改动不会生效。请在服务器上运行 ezx doctor')) continue;
       else next = 'alerted';
     }
     if (next !== a.staleNotice) await d.prepare('UPDATE agents SET stale = ? WHERE server_id = ?').bind(next, server.id).run();
@@ -828,8 +838,9 @@ async function monitor(env) {
     const { got, problems } = await inspect(env, cfg, server, agents[server.id], old);
     if (got && (!old || Date.now() - old.checkedAt >= CRON_REFRESH_MS || (!got.error && !old.ok))) await saveNodes(env, server, old, got);
     const st = states[server.id];
+    const label = serverLabel(server, agents[server.id] && 'https://' + agents[server.id].host);
     if (problems.length === 0) {
-      if (st && st.alerted) messages.push({ id: server.id, text: '🟢 ' + server.name + ' 已恢复\n中断约 ' + duration(Date.now() - st.since) });
+      if (st && st.alerted) messages.push({ id: server.id, text: '🟢 ' + label + ' 已恢复\n中断约 ' + duration(Date.now() - st.since) });
       else delete states[server.id];
       continue;
     }
@@ -838,7 +849,7 @@ async function monitor(env) {
     if (!next.alerted) next.reason = problems.join('；');
     states[server.id] = next;
     if (next.fails >= ALERT_AFTER && !next.alerted) {
-      messages.push({ id: server.id, down: true, text: '🔴 ' + server.name + ' 有问题\n' + problems.join('\n') + '\n开始时间：' + localTime(next.since, cfg.tz) });
+      messages.push({ id: server.id, down: true, text: '🔴 ' + label + ' 有问题\n' + problems.join('\n') + '\n开始时间：' + localTime(next.since, cfg.tz) });
     }
   }
   const active = cfg.notify.enabled && cfg.notify.chatId && env.TELEGRAM_BOT_TOKEN;
@@ -1178,12 +1189,13 @@ async function mutate(env, ctx, cfg, action, b) {
     case 'server-del': {
       const gone = cfg.servers.find((s) => s.id === b.id);
       if (!gone) return { error: '没有这台服务器' };
+      const agentRow = await (await db(env)).prepare('SELECT wake_url FROM agents WHERE server_id = ?').bind(b.id).first();
       cfg.servers = cfg.servers.filter((s) => s.id !== b.id);
       for (const sub of cfg.subs) if (sub.servers) sub.servers = sub.servers.filter((id) => id !== b.id);
       await saveConfig(env, cfg);
       await (await db(env)).prepare('DELETE FROM settings WHERE key = ?').bind('cache:' + b.id).run();
       await dropAgent(env, b.id);
-      ctx.waitUntil(notify(env, cfg, '🗑 ' + gone.name + ' 已从管理页面删除'));
+      ctx.waitUntil(notify(env, cfg, '🗑 ' + serverLabel(gone, agentRow && agentRow.wake_url) + ' 已从管理页面删除'));
       return { ok: true };
     }
     case 'server-refresh': {

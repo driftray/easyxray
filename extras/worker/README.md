@@ -102,7 +102,7 @@ ezx worker upgrade off     # 重新允许：ezx worker upgrade on
 
 ## Telegram 通知（可选）
 
-以下情况发送通知：
+以下情况发送通知，服务器显示为「域名（名称）」，还没有接入过的只显示名称：
 
 | 类型 | 内容 |
 |---|---|
