@@ -216,6 +216,37 @@ x apply >/dev/null 2>&1
 check "端口冲突时 apply 失败且旧配置保留" cfg '.inbounds | length == 5'
 cp "${R}/state.ok" "${R}/etc/easyxray/state.json"
 x protocol disable hysteria2 >/dev/null 2>&1
+# 让某个命令在参数符合 $2 时失败，模拟生成出错或磁盘写满
+broken() {
+    mkdir -p "${R}/broken"
+    printf '#!/bin/bash\ncase "$*" in %s) exit 5 ;; esac\nexec %s "$@"\n' "$2" "$(command -v "$1")" >"${R}/broken/$1"
+    chmod +x "${R}/broken/$1"
+}
+live_files() { (cd "${R}/etc" && find easyxray/state.json easyxray/xray easyxray/subscribe easyxray/snapshots nginx -type f -exec cksum {} + | sort); }
+# 出错时命令要失败、说明原因，正在使用的文件一个都不变，也不留下临时目录
+check_broken() {
+    local name=$1 want=$2 before out rc
+    shift 2
+    before=$(live_files)
+    out=$(PATH="${R}/broken:${PATH}" x "$@" 2>&1 </dev/null)
+    rc=$?
+    check "${name}：返回失败并说明原因" test "${rc}:$(grep -c "${want}" <<<"${out}")" == "1:1"
+    check "${name}：原来的文件不变" test "$(live_files)" == "${before}"
+    check "${name}：不留下临时目录" test -z "$(find "${R}/etc/easyxray" -maxdepth 1 -name '.apply.*')"
+    rm -rf "${R}/broken"
+}
+broken jq '*easyxray-nodes*'
+check_broken "JSON 订阅生成失败" "生成订阅失败" apply
+broken jq '*easyxray-nodes*'
+check_broken "添加用户时订阅生成失败" "生成订阅失败" user add broken@xray.fake
+broken jq '*protocol:\ \$p*'
+check_broken "订阅节点生成失败" "生成订阅失败" apply
+broken base64 '*'
+check_broken "通用订阅写入失败" "生成订阅失败" apply
+broken cp '*snapshots*'
+check_broken "快照保存失败" "保存快照失败" apply
+broken mv '*/subscribe'*
+check_broken "替换文件失败" "写入新配置失败" apply
 x rollback >/dev/null 2>&1
 check "rollback 恢复到关闭 Hysteria2 之前" cfg '[.inbounds[].tag] | index("hysteria2")'
 check "rollback 后状态文件和配置一致" jq -e '.protocols.hysteria2.enabled == true' "${R}/etc/easyxray/state.json"

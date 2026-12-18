@@ -9,16 +9,18 @@ xray_test_dir() {
 
 # 保存当前生效的状态和配置，返回快照目录。
 # apply_change 在调用 ez_apply 之前已经改了状态文件，这时用 EZ_PREV_STATE 指向修改前的状态，
-# 保证快照里的状态和配置是同一时刻的，回滚后两者一致。可以指定保存的目录
+# 保证快照里的状态和配置是同一时刻的，回滚后两者一致。可以指定保存的目录。没有保存完整时删掉并返回失败
 snapshot_save() {
     local dir=${1:-} state=${EZ_PREV_STATE:-${EZ_STATE}}
     [[ -n "${dir}" ]] || dir="${EZ_SNAPSHOTS}/$(date +%Y%m%d-%H%M%S)-$$"
-    mkdir -p "${dir}"
-    [[ -f "${state}" ]] && cp -p "${state}" "${dir}/state.json"
-    [[ -d "${EZ_XRAY_CONF}" ]] && cp -rp "${EZ_XRAY_CONF}" "${dir}/xray"
-    [[ -d "${EZ_SUB}" ]] && cp -rp "${EZ_SUB}" "${dir}/subscribe"
-    [[ -f "${EZ_NGINX_CONF}" ]] && cp -p "${EZ_NGINX_CONF}" "${dir}/nginx.conf"
-    chmod 700 "${dir}"
+    mkdir -p "${dir}" && chmod 700 "${dir}" &&
+        { [[ ! -f "${state}" ]] || cp -p "${state}" "${dir}/state.json"; } &&
+        { [[ ! -d "${EZ_XRAY_CONF}" ]] || cp -rp "${EZ_XRAY_CONF}" "${dir}/xray"; } &&
+        { [[ ! -d "${EZ_SUB}" ]] || cp -rp "${EZ_SUB}" "${dir}/subscribe"; } &&
+        { [[ ! -f "${EZ_NGINX_CONF}" ]] || cp -p "${EZ_NGINX_CONF}" "${dir}/nginx.conf"; } || {
+        rm -rf "${dir}"
+        return 1
+    }
     printf '%s' "${dir}"
 }
 
@@ -120,16 +122,32 @@ health_check() {
     return 0
 }
 
-ez_apply() {
-    local tmp out snapshot
-    ez_lock
-    tmp=$(mktemp -d)
-    mkdir -p "${tmp}/xray" "${tmp}/subscribe" "${EZ_LOG}" "${EZ_SNAPSHOTS}"
+# 把生成的文件放到正式位置。临时目录在同一个文件系统里，mv 只是改名
+apply_install_files() {
+    local tmp=$1
+    rm -rf "${EZ_XRAY_CONF}" "${EZ_SUB}" &&
+        mv "${tmp}/xray" "${EZ_XRAY_CONF}" &&
+        mv "${tmp}/subscribe" "${EZ_SUB}" || return 1
+    if no_domain; then
+        rm -f "${EZ_NGINX_CONF}"
+    else
+        mkdir -p "$(dirname "${EZ_NGINX_CONF}")" && cp "${tmp}/nginx.conf" "${EZ_NGINX_CONF}"
+    fi
+}
 
-    xray_config_json >"${tmp}/xray/config.json" || { rm -rf "${tmp}"; die "生成 Xray 配置失败"; }
-    render_subscriptions "${tmp}/subscribe"
+ez_apply() {
+    local tmp out snapshot nginx
+    ez_lock
+    rm -rf "${EZ_ETC}"/.apply.* # 上次中途断电留下的
+    tmp=$(mktemp -d "${EZ_ETC}/.apply.XXXXXX") && mkdir -p "${tmp}/xray" "${EZ_LOG}" "${EZ_SNAPSHOTS}" || die "无法创建临时目录，没有做任何修改"
+
+    # 全部生成成功才替换
+    xray_config_json >"${tmp}/xray/config.json" || { rm -rf "${tmp}"; die "生成 Xray 配置失败，没有做任何修改"; }
+    render_subscriptions "${tmp}/subscribe" || { rm -rf "${tmp}"; die "生成订阅失败，没有做任何修改"; }
     # 无域名模式不用 Nginx
-    no_domain || render_nginx_conf >"${tmp}/nginx.conf"
+    if ! no_domain; then
+        nginx=$(render_nginx_conf) && printf '%s\n' "${nginx}" >"${tmp}/nginx.conf" || { rm -rf "${tmp}"; die "生成 Nginx 配置失败，没有做任何修改"; }
+    fi
 
     if ! out=$(xray_test_dir "${tmp}/xray"); then
         err "Xray 配置校验失败，没有做任何修改："
@@ -138,15 +156,15 @@ ez_apply() {
         return 1
     fi
 
-    snapshot=$(snapshot_save)
-    rm -rf "${EZ_XRAY_CONF}" "${EZ_SUB}"
-    mv "${tmp}/xray" "${EZ_XRAY_CONF}"
-    mv "${tmp}/subscribe" "${EZ_SUB}"
-    if no_domain; then
-        rm -f "${EZ_NGINX_CONF}"
-    else
-        mkdir -p "$(dirname "${EZ_NGINX_CONF}")"
-        cp "${tmp}/nginx.conf" "${EZ_NGINX_CONF}"
+    snapshot=$(snapshot_save) || { rm -rf "${tmp}"; die "保存快照失败，没有做任何修改，请检查磁盘空间"; }
+    if ! apply_install_files "${tmp}"; then
+        err "写入新配置失败，已恢复上一份配置，请检查磁盘空间"
+        rm -rf "${tmp}"
+        snapshot_restore_files "${snapshot}"
+        fix_permissions
+        # 已经完整恢复时，这份快照和当前配置相同，留着会让下一次 rollback 没有效果
+        diff -r "${snapshot}/xray" "${EZ_XRAY_CONF}" >/dev/null 2>&1 && diff -r "${snapshot}/subscribe" "${EZ_SUB}" >/dev/null 2>&1 && rm -rf "${snapshot}"
+        return 1
     fi
     rm -rf "${tmp}"
     worker_prepare
@@ -203,7 +221,7 @@ ez_rollback() {
     last=$(find "${EZ_SNAPSHOTS}" -mindepth 1 -maxdepth 1 -type d 2>/dev/null | sort -r | head -1)
     [[ -n "${last}" ]] || die "没有可以恢复的快照"
     # 不放在快照目录里，免得被当成最新的快照
-    current=$(snapshot_save "$(dirname "${EZ_SNAPSHOTS}")/rollback-current-$$")
+    current=$(snapshot_save "$(dirname "${EZ_SNAPSHOTS}")/rollback-current-$$") || die "保存当前配置失败，没有做任何修改，请检查磁盘空间"
     info "恢复到快照：$(basename "${last}")"
     snapshot_restore_files "${last}"
     worker_prepare

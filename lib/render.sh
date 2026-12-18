@@ -84,8 +84,8 @@ user_mihomo() {
     local uuid=$1 email=$2 p proxies group
     proxies=$(while read -r p; do
         [[ -z "${p}" ]] && continue
-        proto_call "${p}" mihomo "${uuid}" "${email}"
-    done < <(enabled_protocols))
+        proto_call "${p}" mihomo "${uuid}" "${email}" || exit 1
+    done < <(enabled_protocols)) || return 1
     group=$(sed -n 's/^  - name: \(".*"\)$/      - \1/p' <<<"${proxies}")
     cat <<EOF
 proxies:
@@ -121,35 +121,41 @@ user_json() {
     local uuid=$1 email=$2 p link mihomo name nodes='[]'
     while read -r p; do
         [[ -z "${p}" ]] && continue
-        link=$(proto_call "${p}" link "${uuid}" "${email}")
-        mihomo=$(proto_call "${p}" mihomo "${uuid}" "${email}")
+        link=$(proto_call "${p}" link "${uuid}" "${email}") || return 1
+        mihomo=$(proto_call "${p}" mihomo "${uuid}" "${email}") || return 1
         name=$(urldecode_name "${link}")
         nodes=$(jq -c --arg p "${p}" --arg t "$(proto_call "${p}" title)" --arg n "${name}" \
             --arg l "${name#"${email%@*}_"}" --arg link "${link}" --arg m "${mihomo}" \
-            '. + [{protocol: $p, title: $t, name: $n, label: $l, link: $link, mihomo: $m}]' <<<"${nodes}")
+            '. + [{protocol: $p, title: $t, name: $n, label: $l, link: $link, mihomo: $m}]' <<<"${nodes}") || return 1
     done < <(enabled_protocols)
     jq -n --arg v "${EZ_VERSION}" --argjson nodes "${nodes}" '{format: "easyxray-nodes", version: 1, generator: ("easyxray " + $v), nodes: $nodes}'
 }
 
 # 生成订阅文件：每个用户一个，文件名是该用户的随机令牌，内容为 base64 编码的链接列表。
-# 各用户的订阅只有 UUID 和用户名不同：先用占位的 UUID 和用户名生成一份，再逐个替换，用户多时也很快
+# 各用户的订阅只有 UUID 和用户名不同：先用占位的 UUID 和用户名生成一份，再逐个替换，用户多时也很快。
+# 内容不完整或者写入失败时返回失败
 render_subscriptions() {
-    local outdir=$1 uuid email token name encoded links yaml json
+    local outdir=$1 uuid email token name encoded links yaml json count users
     local id=EZXUUIDPLACEHOLDER user=EZXNAMEPLACEHOLDER
-    mkdir -p "${outdir}"
-    json=$(user_json "${id}" "${user}@x.fake")
-    links=$(jq -r '.nodes[].link' <<<"${json}")
-    yaml=$(user_mihomo "${id}" "${user}@x.fake")
+    mkdir -p "${outdir}" || return 1
+    json=$(user_json "${id}" "${user}@x.fake") || return 1
+    links=$(jq -r '.nodes[].link' <<<"${json}") || return 1
+    yaml=$(user_mihomo "${id}" "${user}@x.fake") || return 1
+    # 每个启用的协议都要有一个节点，并且有地址和端口
+    count=$(enabled_protocols | grep -c .)
+    jq -e --argjson n "${count}" '(.nodes | length) == $n and $n > 0 and all(.nodes[]; .link | test("^[a-z0-9]+://[^@]+@[^?]+:[0-9]+[?]"))' <<<"${json}" >/dev/null || return 1
+    [[ "$(grep -c '^  - name: "' <<<"${yaml}")" == "${count}" ]] || return 1
+    users=$(jq -r '.users[] | [.uuid, .email, .subToken] | @tsv' "${EZ_STATE}") || return 1
     while IFS=$'\t' read -r uuid email token; do
         [[ -z "${token}" ]] && continue
         name=${email%@*}
         # 链接里的名字经过 URL 编码，用户名允许的字符里只有 % 和 + 需要编码
         encoded=${name//%/%25}
         encoded=${encoded//+/%2B}
-        subscription_fill "${links}" | base64 | tr -d '\n' >"${outdir}/${token}"
-        subscription_fill "${yaml}" >"${outdir}/${token}.yaml"
-        subscription_fill "${json}" >"${outdir}/${token}.json"
-    done < <(jq -r '.users[] | [.uuid, .email, .subToken] | @tsv' "${EZ_STATE}")
+        subscription_fill "${links}" | base64 | tr -d '\n' >"${outdir}/${token}" || return 1
+        subscription_fill "${yaml}" >"${outdir}/${token}.yaml" || return 1
+        subscription_fill "${json}" >"${outdir}/${token}.json" || return 1
+    done <<<"${users}"
 }
 
 # 把占位的 UUID 和用户名换成真实的，用的是 render_subscriptions 里的变量
