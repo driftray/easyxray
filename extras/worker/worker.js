@@ -13,7 +13,7 @@
 // 部署方法见同目录的 README.md。
 
 // 管理页面自己的版本，和 easyxray 的版本无关。修改时同时改 VERSION 文件，已部署的页面靠它检查新版本
-const WORKER_VERSION = '2.1.0';
+const WORKER_VERSION = '2.2.0';
 const PROTOCOLS = [
   ['reality-vision', 'Reality-Vision'],
   ['hysteria2', 'Hysteria2'],
@@ -36,6 +36,8 @@ const WORKER_VERSION_URL = 'https://raw.githubusercontent.com/driftray/easyxray/
 const LATEST_MS = 6 * 60 * 60 * 1000; // 多久检查一次 easyxray 和管理页面的新版本
 const STALE_MS = 30 * 60 * 1000; // 服务器每 10 分钟同步一次，多久没有同步算中断
 const UPGRADE_TIMEOUT_MS = 20 * 60 * 1000; // 通知升级后多久没有结果算失败
+// 可选的时区，和 UTC 相差的分钟数
+const TIMEZONES = [...Array.from({ length: 27 }, (_, i) => (i - 12) * 60), -570, -210, 210, 270, 330, 345, 390, 570, 630, 765].sort((a, b) => a - b);
 const TEST_URL = 'https://www.gstatic.com/generate_204';
 
 export default {
@@ -47,7 +49,7 @@ export default {
     }
   },
   async scheduled(event, env, ctx) {
-    await Promise.all([monitor(env), maintainUsers(env), checkLatest(env, false)]);
+    await Promise.all([monitor(env), maintainUsers(env), checkLatest(env, false).then(() => announceVersions(env))]);
   },
 };
 
@@ -162,7 +164,7 @@ async function putSetting(env, key, value) {
 
 function cleanConfig(c) {
   const cfg = c || {};
-  return { servers: Array.isArray(cfg.servers) ? cfg.servers : [], subs: Array.isArray(cfg.subs) ? cfg.subs : [], notify: { enabled: false, chatId: '', ...cfg.notify } };
+  return { tz: TIMEZONES.includes(cfg.tz) ? cfg.tz : 480, servers: Array.isArray(cfg.servers) ? cfg.servers : [], subs: Array.isArray(cfg.subs) ? cfg.subs : [], notify: { enabled: false, chatId: '', ...cfg.notify } };
 }
 const loadConfig = async (env) => cleanConfig(await getSetting(env, 'config'));
 const saveConfig = (env, cfg) => putSetting(env, 'config', cfg);
@@ -217,7 +219,7 @@ async function saveNodes(env, server, old, got) {
 // ---------- 用户与服务器同步（D1） ----------
 //
 // users 用户，all_servers 为 1 时包含全部服务器、以后添加的也自动加上。user_servers 用户在哪些服务器上，agents 接入的服务器（left_at 是退出的时间，stale 是同步中断的提醒进度：waiting 再等一次，alerted 已通知），user_nodes 服务器报上来的节点。
-// usage_last 每台服务器最近报上来的累计值，usage_daily 每天的用量（北京时间）。共用账户的用量记在 SHARED 名下。
+// usage_last 每台服务器最近报上来的累计值，usage_daily 每天的用量（按设置的时区分天）。共用账户的用量记在 SHARED 名下。
 // 服务器实际有的用户（agents.reported）和应有的不同，就是还没同步，定时任务会再唤醒它。
 
 const SCHEMA_VERSION = 3;
@@ -237,8 +239,8 @@ const REMIND_MS = 3 * DAY_MS; // 到期前多久提醒
 // 没有停用也没有到期的用户；绑定参数是当前时间
 const ACTIVE = 'u.enabled = 1 AND (u.expires_at IS NULL OR u.expires_at > ?)';
 
-// 毫秒时间对应的北京时间日期 YYYY-MM-DD
-const dayOf = (ms) => new Date(ms + 8 * 60 * 60 * 1000).toISOString().slice(0, 10);
+// 毫秒时间在时区 tz（和 UTC 相差的分钟数）里的日期 YYYY-MM-DD
+const dayOf = (ms, tz) => new Date(ms + tz * 60000).toISOString().slice(0, 10);
 const ready = new WeakMap();
 
 // 每个实例第一次用到时检查一次，没有建过表才建；失败时下次重试
@@ -333,7 +335,7 @@ async function agent(req, env, ctx, path) {
     if (old.get(name) !== nodes) batch.push(d.prepare('INSERT OR REPLACE INTO user_nodes (server_id, name, nodes, updated_at) VALUES (?, ?, ?, ?)').bind(a.server_id, name, nodes, now));
   }
   for (const name of old.keys()) if (!reported.has(name)) batch.push(d.prepare('DELETE FROM user_nodes WHERE server_id = ? AND name = ?').bind(a.server_id, name));
-  batch.push(...(await usageWrites(d, a.server_id, body.usage, body.shared, userName, now)));
+  batch.push(...(await usageWrites(d, a.server_id, body.usage, body.shared, userName, now, cfg.tz)));
   if (path === '/agent/leave') {
     // 服务器退出：最后上报一次，然后作废密钥。用户留在服务器上，节点仍然可用，所以继续保留在订阅里
     batch.push(d.prepare("UPDATE agents SET left_at = ?, stale = '', key_hash = 'left:' || server_id, can_upgrade = 0, upgrade_state = '', upgrade_error = '' WHERE server_id = ?").bind(now, a.server_id));
@@ -342,6 +344,13 @@ async function agent(req, env, ctx, path) {
     return json({ ok: true });
   }
   await d.batch(batch);
+  if (server) {
+    const version = String(body.version || '').slice(0, 20);
+    const clash = conflicts.filter((n) => !JSON.parse(a.conflicts).includes(n));
+    if (!a.last_seen || a.left_at) ctx.waitUntil(notify(env, cfg, '🟢 ' + server.name + ' 已接入统一管理' + (version ? '\neasyxray ' + version : '')));
+    else if (a.version && version && a.version !== version) ctx.waitUntil(notify(env, cfg, '🔄 ' + server.name + ' 的 easyxray 已更新：' + a.version + ' → ' + version));
+    if (clash.length) ctx.waitUntil(notify(env, cfg, '⚠️ ' + server.name + ' 上已有同名用户，没有添加：' + clash.join('、')));
+  }
   const upgrade = await upgradeResult(env, ctx, d, cfg, a, up);
   // 告诉服务器哪个用户是共用账户（它的订阅令牌），让它也统计用量
   const shared = server && cfg.subs.length > 0 && (String(server.url || '').match(/\/s\/([0-9a-f]{32})\/json$/) || [])[1];
@@ -366,15 +375,19 @@ async function upgradeResult(env, ctx, d, cfg, a, up) {
   }
   const error = up.allowed !== true ? '这台服务器不允许从管理页面升级' : mine && up.state === 'failed' ? String(up.error || '升级失败').slice(0, 200) : '';
   if (!error) return a.upgrade_id;
-  await failUpgrade(d, a.server_id, error);
+  ctx.waitUntil(notify(env, cfg, await failUpgrade(d, cfg, a.server_id, error)));
   return '';
 }
 
-async function failUpgrade(d, serverId, error) {
+// 记下失败，后面排队的不再升级。返回要发的通知
+async function failUpgrade(d, cfg, serverId, error) {
+  const waiting = (await d.prepare("SELECT COUNT(*) AS n FROM agents WHERE upgrade_state = 'queued'").first()).n;
   await d.batch([
     d.prepare("UPDATE agents SET upgrade_state = 'failed', upgrade_error = ? WHERE server_id = ?").bind(error, serverId),
     d.prepare("UPDATE agents SET upgrade_state = 'stopped' WHERE upgrade_state = 'queued'"),
   ]);
+  const server = cfg.servers.find((s) => s.id === serverId);
+  return '⚠️ ' + (server ? server.name : serverId) + ' 升级 easyxray 失败\n' + error + (waiting ? '\n后面 ' + waiting + ' 台没有升级' : '');
 }
 
 // 没有正在升级的服务器时，从排队的里面取下一台，返回它的 id
@@ -389,10 +402,10 @@ async function nextUpgrade(d, cfg) {
 }
 
 // 定时任务：太久没有结果的算失败；返回需要再次唤醒的服务器
-async function maintainUpgrades(d, cfg) {
+async function maintainUpgrades(env, d, cfg) {
   const sent = await d.prepare("SELECT server_id, upgrade_at FROM agents WHERE upgrade_state = 'sent'").first();
   if (sent && Date.now() - sent.upgrade_at > UPGRADE_TIMEOUT_MS) {
-    await failUpgrade(d, sent.server_id, '20 分钟内没有结果，请登录服务器查看');
+    await notify(env, cfg, await failUpgrade(d, cfg, sent.server_id, '20 分钟内没有结果，请登录服务器查看'));
     return [];
   }
   const id = sent ? sent.server_id : await nextUpgrade(d, cfg);
@@ -425,10 +438,28 @@ async function checkLatest(env, force) {
   ]);
 }
 
+// 有新版本时通知，每个版本只通知一次。所有服务器都已经是新版本时不通知
+async function announceVersions(env) {
+  const all = await allSettings(env);
+  const cfg = cleanConfig(all.config);
+  if (!cfg.notify.enabled) return;
+  const told = all.announced || {};
+  const next = { ...told };
+  if (all.latest && told.easyxray !== all.latest.version) {
+    const v = all.latest.version;
+    const n = Object.values(await agentStates(await db(env))).filter((a) => a.joined && newer(v, a.version)).length;
+    if (n && !(await notify(env, cfg, '🆕 easyxray ' + v + ' 已发布，' + n + ' 台服务器可以升级'))) next.easyxray = v;
+  }
+  if (all.latestWorker && told.worker !== all.latestWorker.version && newer(all.latestWorker.version, WORKER_VERSION)) {
+    if (!(await notify(env, cfg, '🆕 管理页面有新版本：' + WORKER_VERSION + ' → ' + all.latestWorker.version))) next.worker = all.latestWorker.version;
+  }
+  if (JSON.stringify(next) !== JSON.stringify(told)) await putSetting(env, 'announced', next);
+}
+
 // 服务器报上来的是累计值，和上次的差就是新增的用量，所以重复上报、漏报一次都不会算错。
 // epoch 变了说明服务器上的计数从 0 重新开始。返回要执行的写入
 // shared 是共用账户的累计值
-async function usageWrites(d, serverId, usage, shared, userName, now) {
+async function usageWrites(d, serverId, usage, shared, userName, now, tz) {
   const list = Object.entries(usage && typeof usage === 'object' ? usage : {}).map(([email, u]) => [userName(email), u]);
   if (shared) list.push([SHARED, shared]);
   if (list.length === 0) return [];
@@ -454,7 +485,7 @@ async function usageWrites(d, serverId, usage, shared, userName, now) {
       out.push(
         d
           .prepare('INSERT INTO usage_daily (day, user_id, server_id, up, down) VALUES (?, ?, ?, ?, ?) ON CONFLICT (day, user_id, server_id) DO UPDATE SET up = up + excluded.up, down = down + excluded.down')
-          .bind(dayOf(now), id, serverId, up, down),
+          .bind(dayOf(now, tz), id, serverId, up, down),
       );
     }
   }
@@ -462,9 +493,9 @@ async function usageWrites(d, serverId, usage, shared, userName, now) {
 }
 
 // 各用户的用量（上传 + 下载，字节）：{ 用户 id: { today, month, total, usedAt, servers: { 服务器 id: { today, month, total } } } }
-async function usageSummary(d) {
+async function usageSummary(d, tz) {
   const out = {};
-  const today = dayOf(Date.now());
+  const today = dayOf(Date.now(), tz);
   const add = (userId, serverId, part) => {
     const u = (out[userId] = out[userId] || { today: 0, month: 0, total: 0, usedAt: 0, servers: {} });
     const s = (u.servers[serverId] = u.servers[serverId] || { today: 0, month: 0, total: 0 });
@@ -486,9 +517,9 @@ async function usageSummary(d) {
 
 // 看板用的每天用量：{ days: 最近 USAGE_DAYS 天的日期, servers: { id: [每天] }, users: { id: [每天] } }
 const USAGE_DAYS = 90;
-async function usageByDay(d) {
+async function usageByDay(d, tz) {
   const now = Date.now();
-  const days = Array.from({ length: USAGE_DAYS }, (_, i) => dayOf(now - (USAGE_DAYS - 1 - i) * DAY_MS));
+  const days = Array.from({ length: USAGE_DAYS }, (_, i) => dayOf(now - (USAGE_DAYS - 1 - i) * DAY_MS, tz));
   const at = new Map(days.map((x, i) => [x, i]));
   const read = async (col) => {
     const out = {};
@@ -532,13 +563,13 @@ async function maintainUsers(env) {
   const d = await db(env);
   const states = await agentStates(d);
   const cfg = await loadConfig(env);
-  const upgrading = await maintainUpgrades(d, cfg);
+  const upgrading = await maintainUpgrades(env, d, cfg);
   const behind = Object.keys(states).filter((id) => states[id].pending || states[id].stale || upgrading.includes(id));
   if (behind.length) await wake(env, behind);
   await finishConversions(env, d, cfg);
   await remindExpiry(env, d, cfg);
   await remindStale(env, d, cfg, states);
-  await d.prepare('DELETE FROM usage_daily WHERE day < ?').bind(dayOf(Date.now() - KEEP_DAYS * DAY_MS)).run();
+  await d.prepare('DELETE FROM usage_daily WHERE day < ?').bind(dayOf(Date.now() - KEEP_DAYS * DAY_MS, cfg.tz)).run();
 }
 
 async function notify(env, cfg, message) {
@@ -562,7 +593,7 @@ async function remindStale(env, d, cfg, states) {
       next = 'waiting';
     } else if (next === 'waiting') {
       if (down[server.id]) next = '';
-      else if (await notify(env, cfg, '🟠 ' + server.name + ' 同步中断\n最近同步：' + localTime(a.lastSeen) + '\n节点可能仍然可用，但用户的改动不会生效。请在服务器上运行 ezx doctor')) continue;
+      else if (await notify(env, cfg, '🟠 ' + server.name + ' 同步中断\n最近同步：' + localTime(a.lastSeen, cfg.tz) + '\n节点可能仍然可用，但用户的改动不会生效。请在服务器上运行 ezx doctor')) continue;
       else next = 'alerted';
     }
     if (next !== a.staleNotice) await d.prepare('UPDATE agents SET stale = ? WHERE server_id = ?').bind(next, server.id).run();
@@ -577,7 +608,7 @@ async function remindExpiry(env, d, cfg) {
     const stage = u.expires_at <= now ? 'expired' : 'soon';
     if (u.reminded === stage) continue;
     const who = u.note ? u.note + '（' + u.name + '）' : u.name;
-    const error = await sendTelegram(env, cfg.notify.chatId, stage === 'expired' ? '⛔ ' + who + ' 已到期，已自动停用' : '⏰ ' + who + ' 将在 ' + dayOf(u.expires_at - 1) + ' 到期');
+    const error = await sendTelegram(env, cfg.notify.chatId, stage === 'expired' ? '⛔ ' + who + ' 已到期，已自动停用' : '⏰ ' + who + ' 将在 ' + dayOf(u.expires_at - 1, cfg.tz) + ' 到期');
     if (!error) await d.prepare('UPDATE users SET reminded = ? WHERE id = ?').bind(stage, u.id).run();
   }
 }
@@ -593,7 +624,7 @@ async function userReady(d, user) {
 // 共用订阅转为用户：用户在各台服务器上建好之前，原地址继续用共用节点；建好之后删掉共用订阅，同一个地址改由用户提供
 async function finishConversions(env, d, cfg) {
   if (!cfg.subs.some((s) => s.convert)) return;
-  const users = await listUsers(d);
+  const users = await listUsers(d, cfg.tz);
   const done = new Set();
   for (const s of cfg.subs) {
     if (!s.convert) continue;
@@ -605,7 +636,7 @@ async function finishConversions(env, d, cfg) {
   await saveConfig(env, cfg);
 }
 
-async function listUsers(d) {
+async function listUsers(d, tz) {
   const servers = {};
   for (const r of await rows(d.prepare('SELECT user_id, server_id FROM user_servers'))) (servers[r.user_id] = servers[r.user_id] || []).push(r.server_id);
   return (await rows(d.prepare('SELECT * FROM users ORDER BY created_at, name'))).map((u) => ({
@@ -614,7 +645,7 @@ async function listUsers(d) {
     note: u.note,
     token: u.token,
     enabled: Boolean(u.enabled),
-    expires: u.expires_at ? dayOf(u.expires_at - 1) : '',
+    expires: u.expires_at ? dayOf(u.expires_at - 1, tz) : '',
     expiresAt: u.expires_at || 0,
     active: Boolean(u.enabled) && (!u.expires_at || u.expires_at > Date.now()),
     protocols: u.protocols ? JSON.parse(u.protocols) : null,
@@ -631,14 +662,13 @@ async function userNodes(env, cfg, user) {
   return mergeNodes(servers, servers.map((s) => saved.get(s.id)), user.protocols);
 }
 
-// 「2027-01-31」→ 这一天结束的时间（北京时间）；空为不限期。格式不对时返回 NaN
-function parseExpiry(v) {
+// 「2027-01-31」→ 这一天在时区 tz 里结束的时间；空为不限期。格式不对时返回 NaN
+function parseExpiry(v, tz) {
   const s = String(v || '').trim();
   if (!s) return null;
-  const ms = /^\d{4}-\d{2}-\d{2}$/.test(s) ? Date.parse(s + 'T00:00:00+08:00') : NaN;
-  return dayOfSafe(ms) === s ? ms + DAY_MS : NaN;
+  const ms = /^\d{4}-\d{2}-\d{2}$/.test(s) ? Date.parse(s + 'T00:00:00Z') - tz * 60000 : NaN;
+  return Number.isFinite(ms) && dayOf(ms, tz) === s ? ms + DAY_MS : NaN;
 }
-const dayOfSafe = (ms) => (Number.isFinite(ms) ? dayOf(ms) : '');
 
 const cleanUserName = (v) => String(v || '').trim().toLowerCase();
 
@@ -662,7 +692,7 @@ async function mutateUsers(env, ctx, cfg, action, b) {
     return { ok: true };
   };
   const joined = (await rows(d.prepare('SELECT server_id FROM agents WHERE left_at = 0'))).map((a) => a.server_id);
-  const user = b.id ? (await listUsers(d)).find((u) => u.id === b.id) : null;
+  const user = b.id ? (await listUsers(d, cfg.tz)).find((u) => u.id === b.id) : null;
   switch (action) {
     case 'agent-key': {
       if (!cfg.servers.some((s) => s.id === b.id)) return { error: '没有这台服务器' };
@@ -679,7 +709,7 @@ async function mutateUsers(env, ctx, cfg, action, b) {
       if (protocols && protocols.length === 0) return { error: '至少选择一个协议' };
       if (servers.length === 0) return { error: '至少选择一台已接入的服务器' };
       const note = cleanName(b.note);
-      const expiresAt = parseExpiry(b.expires);
+      const expiresAt = parseExpiry(b.expires, cfg.tz);
       if (Number.isNaN(expiresAt)) return { error: '到期日格式不正确' };
       if (action === 'user-add') {
         const name = cleanUserName(b.name);
@@ -763,7 +793,7 @@ async function mutateUsers(env, ctx, cfg, action, b) {
 // 设置一台服务器上有哪些用户。选了「全部服务器」的用户始终包含；ids 不是数组时只处理这些用户
 async function setServerUsers(env, serverId, ids) {
   const d = await db(env);
-  const users = await listUsers(d);
+  const users = await listUsers(d, 0); // 用不到日期
   const want = users.filter((u) => u.all || (Array.isArray(ids) ? ids.includes(u.id) : u.servers.includes(serverId)));
   const add = want.filter((u) => !u.servers.includes(serverId));
   const del = users.filter((u) => u.servers.includes(serverId) && !want.includes(u));
@@ -808,7 +838,7 @@ async function monitor(env) {
     if (!next.alerted) next.reason = problems.join('；');
     states[server.id] = next;
     if (next.fails >= ALERT_AFTER && !next.alerted) {
-      messages.push({ id: server.id, down: true, text: '🔴 ' + server.name + ' 有问题\n' + problems.join('\n') + '\n开始时间：' + localTime(next.since) });
+      messages.push({ id: server.id, down: true, text: '🔴 ' + server.name + ' 有问题\n' + problems.join('\n') + '\n开始时间：' + localTime(next.since, cfg.tz) });
     }
   }
   const active = cfg.notify.enabled && cfg.notify.chatId && env.TELEGRAM_BOT_TOKEN;
@@ -902,8 +932,14 @@ function duration(ms) {
   return m < 60 ? m + ' 分钟' : Math.floor(m / 60) + ' 小时 ' + (m % 60) + ' 分钟';
 }
 
-function localTime(ms) {
-  return new Date(ms).toLocaleString('zh-CN', { timeZone: 'Asia/Shanghai', hour12: false }) + '（北京时间）';
+// 480 → 「UTC+8」，330 → 「UTC+5:30」
+function tzName(tz) {
+  const m = Math.abs(tz);
+  return 'UTC' + (tz < 0 ? '-' : '+') + Math.floor(m / 60) + (m % 60 ? ':' + (m % 60) : '');
+}
+
+function localTime(ms, tz) {
+  return new Date(ms + tz * 60000).toISOString().slice(0, 16).replace('T', ' ') + '（' + tzName(tz) + '）';
 }
 
 // 调用 Telegram Bot API；错误信息里不带请求地址，因为地址里有机器人令牌
@@ -969,7 +1005,7 @@ async function subscription(env, token, mihomo) {
   let user = null;
   if (!sub || sub.convert) {
     const d = await db(env);
-    user = (await listUsers(d)).find((u) => u.token === token) || null;
+    user = (await listUsers(d, cfg.tz)).find((u) => u.token === token) || null;
     if (sub && user && (await userReady(d, user))) sub = null;
     if (sub) user = null;
   }
@@ -979,7 +1015,7 @@ async function subscription(env, token, mihomo) {
   // 一个节点都没有时返回错误，客户端会保留原来的节点
   if (nodes.length === 0) return text('暂时没有可用的节点', 503);
   const headers = { 'Cache-Control': 'no-store', 'profile-update-interval': '12' };
-  if (user) headers['subscription-userinfo'] = await userInfo(await db(env), user);
+  if (user) headers['subscription-userinfo'] = await userInfo(await db(env), user, cfg.tz);
   if (!mihomo) {
     return new Response(base64Utf8(nodes.map((n) => n.link).join('\n') + '\n'), {
       headers: { ...headers, 'Content-Type': 'text/plain; charset=utf-8' },
@@ -995,8 +1031,8 @@ async function subscription(env, token, mihomo) {
 }
 
 // 客户端据此显示本月用量和到期日；total=0 表示不限量
-async function userInfo(d, user) {
-  const r = await d.prepare('SELECT COALESCE(SUM(up), 0) AS up, COALESCE(SUM(down), 0) AS down FROM usage_daily WHERE user_id = ? AND day >= ?').bind(user.id, dayOf(Date.now()).slice(0, 8) + '01').first();
+async function userInfo(d, user, tz) {
+  const r = await d.prepare('SELECT COALESCE(SUM(up), 0) AS up, COALESCE(SUM(down), 0) AS down FROM usage_daily WHERE user_id = ? AND day >= ?').bind(user.id, dayOf(Date.now(), tz).slice(0, 8) + '01').first();
   return 'upload=' + r.up + '; download=' + r.down + '; total=0' + (user.expiresAt ? '; expire=' + Math.floor(user.expiresAt / 1000) : '');
 }
 
@@ -1052,12 +1088,12 @@ async function api(req, env, ctx, url, action) {
     return json(result);
   }
   if (req.method === 'GET' && action === 'state') return json(await state(env, url));
-  if (req.method === 'GET' && action === 'usage') return json(await usageByDay(await db(env)));
+  if (req.method === 'GET' && action === 'usage') return json(await usageByDay(await db(env), (await loadConfig(env)).tz));
   if (req.method === 'GET' && action === 'preview') {
     const cfg = await loadConfig(env);
     const id = url.searchParams.get('id');
     const sub = cfg.subs.find((s) => s.id === id);
-    const user = !sub ? (await listUsers(await db(env))).find((u) => u.id === id) : null;
+    const user = !sub ? (await listUsers(await db(env), cfg.tz)).find((u) => u.id === id) : null;
     if (!sub && !user) return json({ error: '没有这个订阅' }, 404);
     const nodes = sub ? await collectNodes(env, cfg, sub) : await userNodes(env, cfg, user);
     return json({ nodes: nodes.map((n) => ({ server: n.server, protocol: n.protocol, name: n.name })) });
@@ -1083,11 +1119,11 @@ async function state(env, url) {
     const c = usesShared(cfg, s, agents[s.id] && agents[s.id].joined) ? sharedCache(all, s) : null;
     status[s.id] = c && { ok: c.ok, nodes: c.nodes.length, protocols: [...new Set(c.nodes.map((n) => n.protocol))], fetchedAt: c.fetchedAt, checkedAt: c.checkedAt, error: c.error };
   }
-  const usage = await usageSummary(d);
+  const usage = await usageSummary(d, cfg.tz);
   const none = { today: 0, month: 0, total: 0, usedAt: 0, servers: {} };
-  const users = (await listUsers(d)).map((u) => ({ ...u, usage: usage[u.id] || none }));
+  const users = (await listUsers(d, cfg.tz)).map((u) => ({ ...u, usage: usage[u.id] || none }));
   return {
-    base: url.origin, protocols: PROTOCOLS, servers: cfg.servers, subs: cfg.subs, status, monitor: all.monitor || {}, users, agents,
+    tz: cfg.tz, tzName: tzName(cfg.tz), timezones: TIMEZONES.map((m) => [m, tzName(m)]), base: url.origin, protocols: PROTOCOLS, servers: cfg.servers, subs: cfg.subs, status, monitor: all.monitor || {}, users, agents,
     sharedUsage: usage[SHARED] || none, notify: { ...cfg.notify, tokenSet: Boolean(env.TELEGRAM_BOT_TOKEN) }, latest: all.latest ? all.latest.version : '',
     worker: WORKER_VERSION, workerLatest: all.latestWorker ? all.latestWorker.version : '', workerNew: Boolean(all.latestWorker && newer(all.latestWorker.version, WORKER_VERSION)),
   };
@@ -1140,12 +1176,14 @@ async function mutate(env, ctx, cfg, action, b) {
       return { ok: true };
     }
     case 'server-del': {
-      if (!serverIds.includes(b.id)) return { error: '没有这台服务器' };
+      const gone = cfg.servers.find((s) => s.id === b.id);
+      if (!gone) return { error: '没有这台服务器' };
       cfg.servers = cfg.servers.filter((s) => s.id !== b.id);
       for (const sub of cfg.subs) if (sub.servers) sub.servers = sub.servers.filter((id) => id !== b.id);
       await saveConfig(env, cfg);
       await (await db(env)).prepare('DELETE FROM settings WHERE key = ?').bind('cache:' + b.id).run();
       await dropAgent(env, b.id);
+      ctx.waitUntil(notify(env, cfg, '🗑 ' + gone.name + ' 已从管理页面删除'));
       return { ok: true };
     }
     case 'server-refresh': {
@@ -1197,6 +1235,19 @@ async function mutate(env, ctx, cfg, action, b) {
       const results = [];
       for (const s of list) results.push({ name: s.name, problems: (await inspect(env, cfg, s, targets[s.id], sharedCache(all, s))).problems });
       return { ok: true, results };
+    }
+    case 'tz-save': {
+      if (!TIMEZONES.includes(b.tz)) return { error: '时区不正确' };
+      const move = (cfg.tz - b.tz) * 60000;
+      if (move === 0) return { ok: true };
+      cfg.tz = b.tz;
+      // 到期日的日期不变，改成在新时区的这一天结束时到期
+      const d = await db(env);
+      await d.batch([
+        d.prepare('INSERT OR REPLACE INTO settings (key, value) VALUES (?, ?)').bind('config', JSON.stringify(cfg)),
+        d.prepare('UPDATE users SET expires_at = expires_at + ? WHERE expires_at IS NOT NULL').bind(move),
+      ]);
+      return { ok: true };
     }
     case 'notify-save': {
       const chatId = String(b.chatId || '').trim();
@@ -1371,6 +1422,7 @@ const ADMIN_HTML = `<!DOCTYPE html>
   fieldset { border: 0; padding: 0; margin: 0 0 16px; min-width: 0; }
   .hint { color: var(--dim); font-size: 13px; margin-top: 5px; }
   input[type=text], input[type=url] { width: 100%; padding: 8px 10px; border: 1px solid var(--line-strong); border-radius: 7px; background: var(--panel); }
+  select { padding: 8px 10px; border: 1px solid var(--line-strong); border-radius: 7px; background: var(--panel); color: var(--fg); font: inherit; min-width: 170px; }
   input[type=date] { padding: 7px 10px; border: 1px solid var(--line-strong); border-radius: 7px; background: var(--panel); min-width: 170px; }
   input:disabled { background: var(--sunk); color: var(--dim); }
   .checks { display: flex; flex-wrap: wrap; gap: 8px; }
@@ -1653,7 +1705,7 @@ const TABS = [
   ['users', '用户', () => S.users.length, viewUsers],
   ['servers', '服务器', () => S.servers.length, viewServers],
   ['subs', '共用订阅', () => S.subs.length, viewSubs],
-  ['notify', '掉线通知', () => null, viewNotify],
+  ['notify', '设置', () => null, viewNotify],
 ];
 
 function go(id) {
@@ -1768,7 +1820,7 @@ function viewBoard() {
       tile('今天使用过的用户', used + ' / ' + S.users.length, live.length === S.users.length ? '全部有效' : (S.users.length - live.length) + ' 个已停用或到期')),
     el('div', { class: 'filters' },
       choice('时间', [[7, '7 天'], [30, '30 天'], [90, '90 天']], range, (v) => { range = v; localStorage.setItem('range', v); render(); }),
-      el('span', { class: 'hint' }, days ? '用量是上传加下载，按北京时间统计' + (days < range ? '，从 ' + shortDay(U.days[first]) + ' 开始' : '') : '还没有用量')),
+      el('span', { class: 'hint' }, days ? '用量是上传加下载，按 ' + S.tzName + ' 统计' + (days < range ? '，从 ' + shortDay(U.days[first]) + ' 开始' : '') : '还没有用量')),
     usageChart(),
     el('div', { class: 'two' }, rank('用户用量', 'users'), rank('服务器用量', 'servers')),
     el('section', { class: 'panel' }, el('h2', {}, '服务器状态'), el('div', { class: 'boxes' }, S.servers.map(serverBox))),
@@ -1974,7 +2026,7 @@ function userDialog(u) {
   dialog(u ? '修改用户' : '添加用户', [
     field('用户名', name, u ? '用户名不能修改' : '英文字母、数字和 . _ -'),
     field('备注（可选）', note),
-    field('到期日（可选）', expires, '这一天结束后（北京时间）自动停用，到期前 3 天发 Telegram 提醒。留空为不限期'),
+    field('到期日（可选）', expires, '这一天结束后（' + S.tzName + '）自动停用，到期前 3 天发 Telegram 提醒。留空为不限期'),
     el('label', { class: 'switch' }, all, '全部服务器，以后添加的也自动加上'),
     servers,
     checks('协议', S.protocols, u ? u.protocols : null, 'p', '只影响订阅里列出哪些节点'),
@@ -2162,12 +2214,13 @@ function subDialog(sub) {
       .then(() => { delete previews[sub.id]; }), '已保存'));
 }
 
-// ---------- 掉线通知 ----------
+// ---------- 设置 ----------
 
 function viewNotify() {
   const n = S.notify;
   const chat = el('input', { type: 'text', placeholder: '123456789', value: n.chatId, inputmode: 'numeric', autocomplete: 'off' });
   const on = el('input', { type: 'checkbox', checked: n.enabled });
+  const zone = el('select', {}, S.timezones.map(([m, t]) => el('option', { value: m, selected: m === S.tz }, t)));
   const people = el('div');
   const results = el('ul', { class: 'results' });
   const body = () => ({ enabled: on.checked, chatId: chat.value });
@@ -2179,10 +2232,15 @@ function viewNotify() {
       : el('div', { class: 'hint' }, '没有找到。先在 Telegram 里给机器人发一条消息，再查找一次。'));
   });
   return [
+    el('section', { class: 'panel' },
+      el('h2', {}, '时区'),
+      field('用量统计和到期日使用的时区', zone, '修改后，新的用量按新时区分天，以前的记录不变；到期日的日期不变'),
+      el('div', { class: 'btns', style: 'margin-top:14px' }, btn('保存', () => run(async () => { await call('tz-save', { tz: Number(zone.value) }); await load(); toast('已保存'); }), 'main'))),
     n.tokenSet ? null : el('div', { class: 'note' }, '还没有设置机器人令牌：在 Worker 的「变量和机密」里添加机密 TELEGRAM_BOT_TOKEN。'),
     el('section', { class: 'panel' },
       el('h2', {}, 'Telegram 通知'),
-      el('label', { class: 'switch' }, on, '服务器掉线和恢复时通知我'),
+      el('label', { class: 'switch' }, on, '开启通知'),
+      el('div', { class: 'hint', style: 'margin:0 0 12px' }, '服务器掉线、同步中断和恢复，接入、退出和删除，版本更新和升级失败，同名冲突，用户到期，以及有新版本时通知。'),
       field('Chat ID', chat),
       people,
       el('div', { class: 'btns', style: 'margin-top:14px' },

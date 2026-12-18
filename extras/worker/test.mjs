@@ -280,7 +280,7 @@ await cron();
 check('Telegram 恢复后补发端口通知', sent.length === 3 && sent[2].text.includes('端口连不上：8001'));
 await post('server-del', { id: usId });
 await cron();
-check('删除服务器后清除它的状态', !(await getState()).monitor[usId] && sent.length === 3);
+check('删除服务器后清除它的状态', !(await getState()).monitor[usId] && sent.length === 4 && sent[3].text.includes('美国 已从管理页面删除'));
 
 console.log('用户与服务器同步');
 check('密钥不对时同步接口返回 401', (await req('/agent/ping', { headers: { Authorization: 'Bearer ' + 'a'.repeat(64) } })).status === 401);
@@ -691,6 +691,76 @@ console.log('退出与同步中断');
   const back = await (await report(key, '/agent/sync', ['alice'])).json();
   check('重新接入后恢复正常', back.users.join() === 'alice@xray.fake' && !(await a()).left && (await a()).joined && !(await a()).stale);
   check('退出接口需要密钥，只接受 POST', (await call('/agent/leave', { method: 'POST', body: '{}' })).status === 401 && (await call('/agent/leave', { headers: { Authorization: 'Bearer ' + key } })).status === 405);
+  Date.now = t0;
+}
+
+console.log('时区');
+{
+  const zenv = { DB: new MemD1(), ADMIN_PASSWORD: 'pw', TELEGRAM_BOT_TOKEN: 'tg', TEST_CONNECT };
+  const bg = [];
+  const zctx = { waitUntil: (p) => bg.push(p) };
+  const A = { Authorization: 'Basic ' + btoa('admin:pw') };
+  const call = (p, o) => worker.fetch(new Request(ORIGIN + p, o), zenv, zctx);
+  const zpost = async (a, b) => { const r = await call('/admin/api/' + a, { method: 'POST', headers: { ...A, 'X-Requested-With': 'easyxray' }, body: JSON.stringify(b || {}) }); return { status: r.status, ...(await r.json()) }; };
+  const zst = async () => (await call('/admin/api/state', { headers: A })).json();
+  const t0 = Date.now;
+  let now = Date.parse('2027-03-01T17:30:00Z'); // UTC+8 是 3 月 2 日 01:30
+  Date.now = () => now;
+  const id = (await zpost('server-add', { name: 'Z' })).id;
+  const key = (await zpost('agent-key', { id })).key;
+  const zsync = async (n, extra) => { await call('/agent/sync', { method: 'POST', headers: { Authorization: 'Bearer ' + key }, body: JSON.stringify({ version: '1.1.0', wake: 'https://zone.example.com/s/' + 'a'.repeat(32) + '/wake', users: [{ email: 'alice@xray.fake', nodes: sampleNodes('alice', 'zone.example.com').nodes }], usage: { 'alice@xray.fake': { epoch: 'e', up: n, down: 0 } }, ...extra }) }); await Promise.all(bg); };
+  await zpost('notify-save', { enabled: true, chatId: '42' });
+  sent.length = 0;
+  await zsync(0);
+  check('服务器接入时通知一次', sent.length === 1 && sent[0].text.includes('Z 已接入统一管理') && sent[0].text.includes('1.1.0'));
+  await zpost('user-add', { name: 'alice', all: true, expires: '2027-03-10' });
+  await zpost('user-add', { name: 'bob', all: true });
+  await zsync(100);
+  check('之后的同步不再通知', sent.length === 1);
+  const daily = () => zenv.DB.sql.prepare('SELECT day, up FROM usage_daily ORDER BY day').all().map((x) => x.day + '=' + x.up).join();
+  let z = await zst();
+  check('默认是 UTC+8', z.tz === 480 && z.tzName === 'UTC+8' && daily() === '2027-03-02=100' && z.users[0].expiresAt === Date.parse('2027-03-10T16:00:00Z'));
+  check('时区不正确时拒绝', (await zpost('tz-save', { tz: 481 })).status === 400 && (await zpost('tz-save', { tz: '480' })).status === 400);
+  await zpost('tz-save', { tz: -300 });
+  z = await zst();
+  check('修改时区后到期日的日期不变，到期时刻跟着变', z.tzName === 'UTC-5' && z.users[0].expires === '2027-03-10' && z.users[0].expiresAt === Date.parse('2027-03-11T05:00:00Z') && z.users[1].expires === '' && z.users[1].expiresAt === 0);
+  await zsync(150);
+  check('新的用量按新时区分天，以前的记录不变', daily() === '2027-03-01=50,2027-03-02=100');
+  z = await zst();
+  const g = await (await call('/admin/api/usage', { headers: A })).json();
+  check('今天用量和看板按新时区计算', z.users[0].usage.today === 50 && g.days[89] === '2027-03-01' && g.servers[id][89] === 50 && z.users[0].usage.total === 150);
+  await zpost('tz-save', { tz: 330 });
+  z = await zst();
+  check('支持半小时的时区', z.tzName === 'UTC+5:30' && z.users[0].expires === '2027-03-10' && z.users[0].expiresAt === Date.parse('2027-03-10T18:30:00Z'));
+  await zpost('user-update', { id: z.users[0].id, all: true, expires: '2027-04-01' });
+  check('新设的到期日使用当前时区', (await zst()).users[0].expiresAt === Date.parse('2027-04-01T18:30:00Z'));
+  check('其他设置保持不变', (await zst()).notify.chatId === '42' && (await zst()).servers.length === 1);
+
+  sent.length = 0;
+  await zsync(150, { version: '1.1.1' });
+  check('服务器更新后通知', sent.length === 1 && sent[0].text.includes('1.1.0 → 1.1.1'));
+  await zsync(150, { version: '1.1.1', conflicts: ['bob@xray.fake'] });
+  await zsync(150, { version: '1.1.1', conflicts: ['bob@xray.fake'] });
+  check('同名冲突只通知一次', sent.length === 2 && sent[1].text.includes('同名用户') && sent[1].text.includes('bob'));
+  await zpost('notify-save', { enabled: false, chatId: '42' });
+  await zsync(150, { version: '1.1.2' });
+  check('关闭通知后都不发送', sent.length === 2);
+  await zpost('notify-save', { enabled: true, chatId: '42' });
+
+  const put = (k, v) => zenv.DB.sql.prepare('INSERT OR REPLACE INTO settings VALUES (?, ?)').run(k, JSON.stringify(v));
+  const cronNow = async () => { sent.length = 0; now += 60000; await worker.scheduled({}, zenv, zctx); await Promise.all(bg); return sent.map((x) => x.text); };
+  put('latest', { version: '9.0.0', at: now + 3e5 });
+  put('latestWorker', { version: '99.0.0', at: now + 3e5 });
+  const n1 = await cronNow();
+  check('有新版本时各通知一次', n1.length === 2 && n1.some((x) => x.includes('easyxray 9.0.0') && x.includes('1 台')) && n1.some((x) => x.includes('管理页面有新版本') && x.includes('99.0.0')) && (await cronNow()).length === 0);
+  await zsync(150, { version: '9.1.0' });
+  put('latest', { version: '9.1.0', at: now + 3e5 });
+  check('服务器都已更新时不通知新版本', (await cronNow()).length === 0);
+
+  zenv.DB.sql.prepare("UPDATE agents SET upgrade_state = 'sent', upgrade_id = 'x1'").run();
+  sent.length = 0;
+  await zsync(150, { version: '9.1.0', upgrade: { allowed: true, id: 'x1', state: 'failed', error: '下载失败' } });
+  check('升级失败时通知原因', sent.length === 1 && sent[0].text.includes('Z 升级 easyxray 失败') && sent[0].text.includes('下载失败'));
   Date.now = t0;
 }
 
