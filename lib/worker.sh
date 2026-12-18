@@ -377,12 +377,21 @@ worker_sync() {
 # ---------- 接入与退出 ----------
 
 worker_join_state() {
-    state_update '.worker = {url: $url, key: $key, wakeToken: $wake} + (if .worker.upgrade == false then {upgrade: false} else {} end)' --arg url "$1" --arg key "$2" --arg wake "$(rand_hex 32)"
+    state_update '.users |= map(if .formerWorker == $url then .managed = true else . end | del(.formerWorker)) | .worker = {url: $url, key: $key, wakeToken: $wake} + (if .worker.upgrade == false then {upgrade: false} else {} end)' --arg url "$1" --arg key "$2" --arg wake "$(rand_hex 32)"
 }
 
-# 退出后，Worker 添加的用户变成本机用户，不会失效
+# 退出后，Worker 添加的用户变成本机用户，不会失效。记下原来的 Worker，重新接入同一个时认回来
 worker_leave_state() {
-    state_update 'del(.worker) | .users |= map(del(.managed, .placeholder))'
+    state_update '.worker.url as $u | del(.worker) | .users |= map((if .managed then .formerWorker = $u else . end) | del(.managed, .placeholder))'
+}
+
+# 退出时告诉 Worker，并带上最后的用量。先生成内容，修改状态之后再发送：worker_leave_notify 内容文件 地址 密钥
+worker_leave_notify() {
+    if worker_request /agent/leave "$1" "$2" "$3" >/dev/null 2>&1; then
+        info "已通知管理页面"
+    else
+        warn "没有通知到管理页面，约半小时后那里会显示「同步中断」"
+    fi
 }
 
 worker_check_args() {
@@ -431,13 +440,20 @@ worker_join() {
 }
 
 worker_leave() {
-    local n
+    local n body url key
+    ez_lock
     worker_joined || die "还没有接入 Worker"
+    url=$(state_get .worker.url) key=$(state_get .worker.key)
+    body=$(mktemp)
+    worker_usage_collect
+    worker_report '[]' >"${body}"
     n=$(jq '[.users[] | select(.managed)] | length' "${EZ_STATE}")
     worker_units off
-    apply_change worker_leave_state || { worker_units; return 1; }
+    apply_change worker_leave_state || { worker_units; rm -f "${body}"; return 1; }
     rm -rf "${EZ_WORKER_STATUS}" "${EZ_USAGE}" "${EZ_USAGE}.lock" "${EZ_UPGRADE}" "${EZ_WAKE}"
     ok "已退出 Worker"
+    worker_leave_notify "${body}" "${url}" "${key}"
+    rm -f "${body}"
     ((n == 0)) || warn "Worker 添加的 ${n} 个用户保留在这台服务器上，不需要时用 ezx user del 删除"
 }
 

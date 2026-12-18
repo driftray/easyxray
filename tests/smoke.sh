@@ -398,8 +398,14 @@ if command -v node >/dev/null 2>&1 && node -e 'require("node:sqlite")' 2>/dev/nu
     check "Worker 显示重名" wstate ".agents[\"${sid}\"].conflicts == [\"local\"]"
     adm agent-key "{\"id\":\"${sid}\"}" >/dev/null
     check "密钥失效后同步失败，用户保留" bash -c "! bash ${HERE}/easyxray worker sync && [[ '$(managed)' == '[\"wang@xray.fake\"]' ]] && bash ${HERE}/easyxray worker status | grep -q 失败"
-    x worker leave >/dev/null 2>&1
+    wang=$(jq -c '.users[] | select(.email == "wang@xray.fake") | [.uuid, .subToken]' "${S}")
+    x worker leave >"${R}/leave.log" 2>&1
+    check "密钥失效时也能退出，提示没有通知到" grep -q '没有通知到管理页面' "${R}/leave.log"
     check "退出后用户变成本机用户，配置恢复原样" bash -c "jq -e '.worker == null and all(.users[]; .managed | not) and any(.users[]; .email == \"wang@xray.fake\")' ${S} && ! grep -q easyxray_wake ${R}/etc/nginx/conf.d/easyxray.conf && ! grep -q '\"api\"' ${C}"
+    x worker join "${W}" "$(adm agent-key "{\"id\":\"${sid}\"}" | jq -r .key)" >/dev/null 2>&1
+    check "重新接入同一个 Worker 时认回原来的用户，凭据不变" test "$(jq -c '.users[] | select(.email == "wang@xray.fake" and .managed and (has("formerWorker") | not)) | [.uuid, .subToken]' "${S}")" == "${wang}"
+    x worker leave >"${R}/leave.log" 2>&1
+    check "退出时通知 Worker" bash -c "$(declare -f wstate); W=${W}; grep -q '已通知管理页面' ${R}/leave.log && wstate '.agents[\"${sid}\"] | .left > 0 and (.joined | not)'"
     unset EZ_TEST_STATS
     # 本机没有自己的用户时，用临时用户占位
     wipe() {
@@ -433,6 +439,7 @@ if command -v node >/dev/null 2>&1 && node -e 'require("node:sqlite")' 2>/dev/nu
     x worker sync >/dev/null 2>&1
     check "有用户后删除临时用户" jq -e '[.users[].email] == ["bob@xray.fake"]' "${S}"
     wipe
+    check "完全卸载时通知 Worker" wstate ".agents[\"${sid}\"].left > 0"
     check "名单为空时安装并接入，也用临时用户占位" bash -c "$(declare -f adm wstate); W=${W}; adm user-del \"{\\\"id\\\":\\\"\$(wstate -r '.users[0].id')\\\"}\" >/dev/null; bash ${HERE}/easyxray install --domain test.example.com --worker ${W} $(nkey) >/dev/null 2>&1 && jq -e '(.users | length) == 1 and .users[0].placeholder' ${S}"
     x worker leave >/dev/null 2>&1
     check "退出后临时用户变成普通的本机用户" jq -e '.users[0].placeholder == null' "${S}"

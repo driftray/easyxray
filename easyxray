@@ -755,6 +755,11 @@ cmd_uninstall() {
     [[ "${answer}" == "y" || "${answer}" == "Y" ]] || die "已取消"
     ez_lock
     state_exists && domain=$(state_get .domain)
+    if [[ "${mode}" == purge ]] && state_exists && worker_joined; then
+        worker_usage_collect
+        worker_report '[]' >"${EZ_ETC}/leave.json"
+        worker_leave_notify "${EZ_ETC}/leave.json" "$(state_get .worker.url)" "$(state_get .worker.key)"
+    fi
     remove_system_files
 
     if [[ "${mode}" == keep ]]; then

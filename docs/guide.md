@@ -169,7 +169,7 @@ curl -fsSL https://raw.githubusercontent.com/driftray/easyxray/main/install.sh |
 | `--hy2-port 端口` | Hysteria2 的端口，不填时在 `16384-16402` 内随机选择 |
 | `--hy2-hop 起-止` | 打开 Hysteria2 端口跳跃，例如 `16384-16402` |
 | `--hy2-bandwidth 上行,下行` | Hysteria2 服务端带宽（Mbps），丢包率高的线路使用；写 `test` 时现场测速 |
-| `--version 版本` | 安装指定版本，例如 `--version v1.0.0`，不填时安装最新版本 |
+| `--version 版本` | 安装指定版本，例如 `--version v1.0.1`，不填时安装最新版本 |
 | `--restore 备份文件` | 从备份恢复，见[从备份恢复](#从备份恢复) |
 | `--no-domain` | 无域名安装，见[无域名安装](#无域名安装) |
 | `--target 域名` | 无域名安装的伪装域名，不填时自动推荐 |
@@ -328,7 +328,7 @@ Hysteria2 默认使用 BBR，不用填写带宽。丢包率高的线路需要服
 | 2 删除用户 | 输入用户编号并确认，该用户从所有协议中删除，订阅地址同时失效。至少保留一个用户 |
 | 3 接入 Worker | 粘贴 Worker 管理页面上显示的命令，之后在那里统一管理用户。有本机用户时询问是否删除，默认保留。无域名模式不支持 |
 | 3 立即同步 | 接入 Worker 后显示。立即与 Worker 同步一次用户和用量 |
-| 4 退出 Worker | 接入 Worker 后显示。不再同步，Worker 添加的用户保留在这台服务器上 |
+| 4 退出 Worker | 接入 Worker 后显示。不再同步，并通知管理页面；Worker 添加的用户保留在这台服务器上，重新接入同一个 Worker 时自动恢复管理 |
 | 5 关闭从管理页面升级 | 接入 Worker 后显示。关闭后，管理页面不能升级这台服务器的 easyxray；再选一次重新允许 |
 
 由 Worker 添加的用户标有「由 Worker 管理」，只能在 Worker 的管理页面删除。
@@ -490,7 +490,7 @@ ezx worker join https://sub.example.com 密钥   # 接入 Worker，在网页上�
 ezx worker status                     # 查看同步状态
 ezx worker sync                       # 立即同步
 ezx worker upgrade off                # 不允许从管理页面升级 easyxray，on 为允许（默认）
-ezx worker leave                      # 退出，Worker 添加的用户保留
+ezx worker leave                      # 退出并通知管理页面，Worker 添加的用户保留
 ezx sub                               # 所有用户的订阅
 ezx sub alice@example.com
 
@@ -518,7 +518,7 @@ ezx geo update                        # 更新 geo 数据
 ezx geo auto off                      # 关闭 geo 数据自动更新（on 为开启）
 ezx mptcp on                          # 开启系统的 MPTCP（默认关闭，off 为关闭）
 ezx update                            # 更新 easyxray 到最新发布版本
-ezx update v1.0.0                     # 更新或换回指定版本
+ezx update v1.0.1                     # 更新或换回指定版本
 ezx xray version
 ezx xray use                          # 更新到 Xray 最新正式版（也可以写版本号），确认后切换，-y 不确认
 ezx log debug 30                      # 开启调试日志 30 分钟

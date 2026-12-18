@@ -13,7 +13,7 @@
 // 部署方法见同目录的 README.md。
 
 // 管理页面自己的版本，和 easyxray 的版本无关。修改时同时改 VERSION 文件，已部署的页面靠它检查新版本
-const WORKER_VERSION = '2.0.0';
+const WORKER_VERSION = '2.1.0';
 const PROTOCOLS = [
   ['reality-vision', 'Reality-Vision'],
   ['hysteria2', 'Hysteria2'],
@@ -34,6 +34,7 @@ const MAX_REPORT = 4 * 1024 * 1024;
 const RELEASES_URL = 'https://github.com/driftray/easyxray/releases/latest';
 const WORKER_VERSION_URL = 'https://raw.githubusercontent.com/driftray/easyxray/main/extras/worker/VERSION';
 const LATEST_MS = 6 * 60 * 60 * 1000; // 多久检查一次 easyxray 和管理页面的新版本
+const STALE_MS = 30 * 60 * 1000; // 服务器每 10 分钟同步一次，多久没有同步算中断
 const UPGRADE_TIMEOUT_MS = 20 * 60 * 1000; // 通知升级后多久没有结果算失败
 const TEST_URL = 'https://www.gstatic.com/generate_204';
 
@@ -57,7 +58,7 @@ async function route(req, env, ctx) {
   if (m && (req.method === 'GET' || req.method === 'HEAD')) {
     return subscription(env, m[1], Boolean(m[2]));
   }
-  if (path === '/agent/ping' || path === '/agent/sync') return agent(req, env, ctx, path);
+  if (path === '/agent/ping' || path === '/agent/sync' || path === '/agent/leave') return agent(req, env, ctx, path);
   if (path === '/admin' || path.startsWith('/admin/')) {
     const denied = await checkAuth(req, env);
     if (denied) return denied;
@@ -215,16 +216,16 @@ async function saveNodes(env, server, old, got) {
 
 // ---------- 用户与服务器同步（D1） ----------
 //
-// users 用户，all_servers 为 1 时包含全部服务器、以后添加的也自动加上。user_servers 用户在哪些服务器上，agents 接入的服务器，user_nodes 服务器报上来的节点。
+// users 用户，all_servers 为 1 时包含全部服务器、以后添加的也自动加上。user_servers 用户在哪些服务器上，agents 接入的服务器（left_at 是退出的时间，stale 是同步中断的提醒进度：waiting 再等一次，alerted 已通知），user_nodes 服务器报上来的节点。
 // usage_last 每台服务器最近报上来的累计值，usage_daily 每天的用量（北京时间）。共用账户的用量记在 SHARED 名下。
 // 服务器实际有的用户（agents.reported）和应有的不同，就是还没同步，定时任务会再唤醒它。
 
-const SCHEMA_VERSION = 2;
+const SCHEMA_VERSION = 3;
 const SCHEMA = [
   'CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL)',
   "CREATE TABLE IF NOT EXISTS users (id TEXT PRIMARY KEY, name TEXT NOT NULL UNIQUE, note TEXT NOT NULL, token TEXT NOT NULL UNIQUE, enabled INTEGER NOT NULL, protocols TEXT, expires_at INTEGER, reminded TEXT NOT NULL DEFAULT '', created_at INTEGER NOT NULL, all_servers INTEGER NOT NULL DEFAULT 0)",
   'CREATE TABLE IF NOT EXISTS user_servers (user_id TEXT NOT NULL, server_id TEXT NOT NULL, PRIMARY KEY (user_id, server_id))',
-  "CREATE TABLE IF NOT EXISTS agents (server_id TEXT PRIMARY KEY, key_hash TEXT NOT NULL UNIQUE, wake_url TEXT NOT NULL DEFAULT '', reported TEXT NOT NULL DEFAULT '[]', conflicts TEXT NOT NULL DEFAULT '[]', version TEXT NOT NULL DEFAULT '', last_seen INTEGER NOT NULL DEFAULT 0, can_upgrade INTEGER NOT NULL DEFAULT 0, upgrade_state TEXT NOT NULL DEFAULT '', upgrade_id TEXT NOT NULL DEFAULT '', upgrade_error TEXT NOT NULL DEFAULT '', upgrade_at INTEGER NOT NULL DEFAULT 0)",
+  "CREATE TABLE IF NOT EXISTS agents (server_id TEXT PRIMARY KEY, key_hash TEXT NOT NULL UNIQUE, wake_url TEXT NOT NULL DEFAULT '', reported TEXT NOT NULL DEFAULT '[]', conflicts TEXT NOT NULL DEFAULT '[]', version TEXT NOT NULL DEFAULT '', last_seen INTEGER NOT NULL DEFAULT 0, can_upgrade INTEGER NOT NULL DEFAULT 0, upgrade_state TEXT NOT NULL DEFAULT '', upgrade_id TEXT NOT NULL DEFAULT '', upgrade_error TEXT NOT NULL DEFAULT '', upgrade_at INTEGER NOT NULL DEFAULT 0, left_at INTEGER NOT NULL DEFAULT 0, stale TEXT NOT NULL DEFAULT '')",
   'CREATE TABLE IF NOT EXISTS user_nodes (server_id TEXT NOT NULL, name TEXT NOT NULL, nodes TEXT NOT NULL, updated_at INTEGER NOT NULL, PRIMARY KEY (server_id, name))',
   'CREATE TABLE IF NOT EXISTS usage_last (server_id TEXT NOT NULL, name TEXT NOT NULL, user_id TEXT NOT NULL, epoch TEXT NOT NULL, up INTEGER NOT NULL, down INTEGER NOT NULL, total_up INTEGER NOT NULL, total_down INTEGER NOT NULL, used_at INTEGER NOT NULL, PRIMARY KEY (server_id, name))',
   'CREATE TABLE IF NOT EXISTS usage_daily (day TEXT NOT NULL, user_id TEXT NOT NULL, server_id TEXT NOT NULL, up INTEGER NOT NULL, down INTEGER NOT NULL, PRIMARY KEY (day, user_id, server_id))',
@@ -257,10 +258,12 @@ async function prepareDb(env) {
   const r = await d.prepare("SELECT value FROM settings WHERE key = 'schema'").first().catch(() => null);
   if (r && Number(r.value) >= SCHEMA_VERSION) return;
   await d.batch(SCHEMA.map((s) => d.prepare(s)));
-  // 1.0 建的用户表没有这一列；已经有时会报重复，忽略
-  await d.prepare('ALTER TABLE users ADD COLUMN all_servers INTEGER NOT NULL DEFAULT 0').run().catch((e) => {
-    if (!/duplicate column/i.test(String(e && e.message))) throw e;
-  });
+  // 早期版本建的表没有这些列；已经有时会报重复，忽略
+  for (const col of ['users ADD COLUMN all_servers INTEGER NOT NULL DEFAULT 0', 'agents ADD COLUMN left_at INTEGER NOT NULL DEFAULT 0', "agents ADD COLUMN stale TEXT NOT NULL DEFAULT ''"]) {
+    await d.prepare('ALTER TABLE ' + col).run().catch((e) => {
+      if (!/duplicate column/i.test(String(e && e.message))) throw e;
+    });
+  }
   const put = (k, v) => d.prepare('INSERT OR IGNORE INTO settings (key, value) VALUES (?, ?)').bind(k, v);
   const moved = [];
   if (env.EZX) {
@@ -323,7 +326,7 @@ async function agent(req, env, ctx, path) {
   const up = body.upgrade && typeof body.upgrade === 'object' ? body.upgrade : {};
   const batch = [
     d
-      .prepare('UPDATE agents SET wake_url = ?, reported = ?, conflicts = ?, version = ?, last_seen = ?, can_upgrade = ? WHERE server_id = ?')
+      .prepare('UPDATE agents SET wake_url = ?, reported = ?, conflicts = ?, version = ?, last_seen = ?, can_upgrade = ?, left_at = 0 WHERE server_id = ?')
       .bind(wakeOk ? wake : '', JSON.stringify([...reported.keys()].sort()), JSON.stringify(conflicts.sort()), String(body.version || '').slice(0, 20), now, up.allowed === true ? 1 : 0, a.server_id),
   ];
   for (const [name, nodes] of reported) {
@@ -331,6 +334,13 @@ async function agent(req, env, ctx, path) {
   }
   for (const name of old.keys()) if (!reported.has(name)) batch.push(d.prepare('DELETE FROM user_nodes WHERE server_id = ? AND name = ?').bind(a.server_id, name));
   batch.push(...(await usageWrites(d, a.server_id, body.usage, body.shared, userName, now)));
+  if (path === '/agent/leave') {
+    // 服务器退出：最后上报一次，然后作废密钥。用户留在服务器上，节点仍然可用，所以继续保留在订阅里
+    batch.push(d.prepare("UPDATE agents SET left_at = ?, stale = '', key_hash = 'left:' || server_id, can_upgrade = 0, upgrade_state = '', upgrade_error = '' WHERE server_id = ?").bind(now, a.server_id));
+    await d.batch(batch);
+    if (server) ctx.waitUntil(notify(env, cfg, '🟡 ' + server.name + ' 已退出统一管理\n在管理页面添加、停用和删除用户不再影响这台服务器'));
+    return json({ ok: true });
+  }
   await d.batch(batch);
   const upgrade = await upgradeResult(env, ctx, d, cfg, a, up);
   // 告诉服务器哪个用户是共用账户（它的订阅令牌），让它也统计用量
@@ -494,7 +504,7 @@ async function usageByDay(d) {
 // 通知服务器来同步。请求里不带任何内容；失败也不要紧，定时任务会再试，服务器每 10 分钟也会自己来
 async function wake(env, serverIds) {
   const d = await db(env);
-  const agents = (await rows(d.prepare("SELECT server_id, wake_url FROM agents WHERE wake_url != ''"))).filter((a) => serverIds.includes(a.server_id));
+  const agents = (await rows(d.prepare("SELECT server_id, wake_url FROM agents WHERE wake_url != '' AND left_at = 0"))).filter((a) => serverIds.includes(a.server_id));
   await Promise.all(
     agents.map((a) =>
       fetch(a.wake_url, { headers: { 'User-Agent': 'easyxray-merge' }, signal: AbortSignal.timeout(FETCH_TIMEOUT_MS), cache: 'no-store', redirect: 'manual' }).catch(() => {}),
@@ -512,7 +522,7 @@ async function agentStates(d) {
   for (const a of await rows(d.prepare('SELECT * FROM agents'))) {
     const conflicts = JSON.parse(a.conflicts);
     const want = (wanted[a.server_id] || []).filter((n) => !conflicts.includes(n)).sort();
-    out[a.server_id] = { pending: JSON.stringify(want) !== a.reported, reported: JSON.parse(a.reported), conflicts, lastSeen: a.last_seen, host: a.wake_url ? new URL(a.wake_url).host : '', version: a.version, joined: a.last_seen > 0, canUpgrade: Boolean(a.can_upgrade), upgrade: a.upgrade_state, upgradeError: a.upgrade_error };
+    out[a.server_id] = { pending: !a.left_at && JSON.stringify(want) !== a.reported, left: a.left_at, stale: a.last_seen > 0 && !a.left_at && Date.now() - a.last_seen > STALE_MS, staleNotice: a.stale, reported: JSON.parse(a.reported), conflicts, lastSeen: a.last_seen, host: a.wake_url ? new URL(a.wake_url).host : '', version: a.version, joined: a.last_seen > 0 && !a.left_at, canUpgrade: Boolean(a.can_upgrade), upgrade: a.upgrade_state, upgradeError: a.upgrade_error };
   }
   return out;
 }
@@ -523,11 +533,40 @@ async function maintainUsers(env) {
   const states = await agentStates(d);
   const cfg = await loadConfig(env);
   const upgrading = await maintainUpgrades(d, cfg);
-  const behind = Object.keys(states).filter((id) => states[id].pending || upgrading.includes(id));
+  const behind = Object.keys(states).filter((id) => states[id].pending || states[id].stale || upgrading.includes(id));
   if (behind.length) await wake(env, behind);
   await finishConversions(env, d, cfg);
   await remindExpiry(env, d, cfg);
+  await remindStale(env, d, cfg, states);
   await d.prepare('DELETE FROM usage_daily WHERE day < ?').bind(dayOf(Date.now() - KEEP_DAYS * DAY_MS)).run();
+}
+
+async function notify(env, cfg, message) {
+  if (!cfg.notify.enabled || !cfg.notify.chatId || !env.TELEGRAM_BOT_TOKEN) return '';
+  const error = await sendTelegram(env, cfg.notify.chatId, message);
+  if (error) console.error('Telegram 通知发送失败：' + error);
+  return error;
+}
+
+// 太久没有同步时提醒。每次都先唤醒一次，下次检查时仍没有同步才通知；服务器已经掉线时不重复提醒
+async function remindStale(env, d, cfg, states) {
+  const down = (await getSetting(env, 'monitor')) || {};
+  for (const server of cfg.servers) {
+    const a = states[server.id];
+    if (!a) continue;
+    let next = a.staleNotice;
+    if (!a.stale) {
+      if (next === 'alerted' && !a.left && (await notify(env, cfg, '🟢 ' + server.name + ' 已恢复同步'))) continue;
+      next = '';
+    } else if (next === '' && !down[server.id]) {
+      next = 'waiting';
+    } else if (next === 'waiting') {
+      if (down[server.id]) next = '';
+      else if (await notify(env, cfg, '🟠 ' + server.name + ' 同步中断\n最近同步：' + localTime(a.lastSeen) + '\n节点可能仍然可用，但用户的改动不会生效。请在服务器上运行 ezx doctor')) continue;
+      else next = 'alerted';
+    }
+    if (next !== a.staleNotice) await d.prepare('UPDATE agents SET stale = ? WHERE server_id = ?').bind(next, server.id).run();
+  }
 }
 
 // 到期前 3 天和到期时各提醒一次，修改到期日后重新计算
@@ -546,7 +585,7 @@ async function remindExpiry(env, d, cfg) {
 // 用户是否已经在所有选中的服务器上建好。还没接入的服务器不等
 async function userReady(d, user) {
   const have = new Set((await rows(d.prepare('SELECT server_id FROM user_nodes WHERE name = ?').bind(user.name))).map((x) => x.server_id));
-  const joined = new Set((await rows(d.prepare('SELECT server_id FROM agents WHERE last_seen > 0'))).map((x) => x.server_id));
+  const joined = new Set((await rows(d.prepare('SELECT server_id FROM agents WHERE last_seen > 0 AND left_at = 0'))).map((x) => x.server_id));
   const need = user.servers.filter((id) => joined.has(id));
   return need.length > 0 && need.every((id) => have.has(id));
 }
@@ -622,7 +661,7 @@ async function mutateUsers(env, ctx, cfg, action, b) {
     if (ids.length) ctx.waitUntil(wake(env, ids));
     return { ok: true };
   };
-  const joined = (await rows(d.prepare('SELECT server_id FROM agents'))).map((a) => a.server_id);
+  const joined = (await rows(d.prepare('SELECT server_id FROM agents WHERE left_at = 0'))).map((a) => a.server_id);
   const user = b.id ? (await listUsers(d)).find((u) => u.id === b.id) : null;
   switch (action) {
     case 'agent-key': {
@@ -1578,6 +1617,7 @@ const daysLeft = (u) => (u.expiresAt ? Math.floor((u.expiresAt - Date.now()) / 8
 // 用户在一台服务器上的状态：[样式, 文字]
 function userOn(u, id) {
   const a = S.agents[id];
+  if (a && a.left) return ['', '已退出'];
   if (!a || !a.joined) return ['', '未接入'];
   if (a.conflicts.includes(u.name)) return ['bad', '同名冲突'];
   if (a.reported.includes(u.name) !== u.active) return ['warn', '等待同步'];
@@ -1596,7 +1636,9 @@ function serverState(s) {
   const st = S.status[s.id];
   const a = S.agents[s.id];
   if (S.monitor[s.id] || (st && !st.ok)) return ['bad', '有问题'];
+  if (a && a.left) return ['warn', '已退出'];
   if (!s.url && !(a && a.joined)) return ['', '未接入'];
+  if (a && a.stale) return ['bad', '同步中断'];
   if (a && a.joined && a.conflicts.length) return ['bad', '同名冲突'];
   if (a && a.upgrade === 'failed') return ['bad', '升级失败'];
   if (a && a.upgrade === 'sent') return ['warn', '正在升级'];
@@ -1713,7 +1755,7 @@ function viewBoard() {
   const m0 = U.days.findIndex((d) => d.startsWith(month));
   const last = U.days[m0 - 1].slice(0, 7);
   const bad = S.servers.filter((s) => serverState(s)[0] === 'bad').length;
-  const off = S.servers.filter((s) => serverState(s)[1] === '未接入').length;
+  const off = S.servers.filter((s) => ['未接入', '已退出'].includes(serverState(s)[1])).length;
   const live = S.users.filter((u) => u.active);
   const used = S.users.filter((u) => u.usage.today > 0).length;
   const tile = (label, value, note, cls) => el('div', { class: 'tile' }, el('span', {}, label), el('b', {}, value), el('small', { class: cls || '' }, note));
@@ -1744,7 +1786,10 @@ function notices() {
   const line = (kind, text, to, label) => list.push(el('li', {}, tag(kind, text), btn2(label || '查看', () => go(to))));
   for (const s of S.servers) {
     const [kind, t] = serverState(s);
-    if (kind === 'bad') line('bad', s.name + '：' + (S.monitor[s.id] ? S.monitor[s.id].reason + '，' + ago(S.monitor[s.id].since) + '开始' : t), 'servers');
+    const a = S.agents[s.id];
+    if (t === '已退出') line('warn', s.name + ' ' + ago(a.left) + '退出了统一管理，用户的改动不再生效', 'servers');
+    else if (t === '同步中断') line('bad', s.name + '：' + ago(a.lastSeen) + '同步过，之后没有再联系，用户的改动不会生效', 'servers');
+    else if (kind === 'bad') line('bad', s.name + '：' + (S.monitor[s.id] ? S.monitor[s.id].reason + '，' + ago(S.monitor[s.id].since) + '开始' : t), 'servers');
   }
   for (const u of S.users) {
     const left = daysLeft(u);
@@ -1973,9 +2018,10 @@ function viewServers() {
       const a = S.agents[s.id];
       const joined = a && a.joined;
       const host = (a && a.host) || (s.url ? new URL(s.url).host : '');
-      const sync = !joined ? '未接入' : [tag(a.pending ? 'warn' : 'ok', a.pending ? '等待同步' : '已同步'), a.reported.length + ' 个用户，' + ago(a.lastSeen) + '联系过',
+      const sync = a && a.left ? [tag('warn', '已退出'), ago(a.left) + '在服务器上退出。原有用户留在服务器上，改动不再生效。可以重新接入，或删除这台服务器'] : !joined ? '未接入' : [a.stale ? tag('bad', '同步中断') : tag(a.pending ? 'warn' : 'ok', a.pending ? '等待同步' : '已同步'), a.reported.length + ' 个用户，' + ago(a.lastSeen) + '联系过',
+        a.stale ? el('div', { class: 'err' }, '请在服务器上运行 ezx doctor 查看原因') : null,
         a.conflicts.length ? el('div', { class: 'err' }, '服务器上已有同名用户，没有添加：' + a.conflicts.join('、')) : null];
-      return item(s.id, s.name, '', [host, ...(joined ? [a.reported.length + ' 个用户', a.version && a.version + (a.outdated ? '（可升级）' : '')] : ['未接入'])].filter(Boolean).join(' · '), tag(...serverState(s)),
+      return item(s.id, s.name, '', [host, ...(joined ? [a.reported.length + ' 个用户', a.version && a.version + (a.outdated ? '（可升级）' : '')] : [a && a.left ? '已退出' : '未接入'])].filter(Boolean).join(' · '), tag(...serverState(s)),
         // 有服务器没接入时，其他行也留出按钮的位置，保持对齐
         !allJoined ? (joined ? ' ' : btn('接入', () => joinDialog(s))) : null,
         () => [
@@ -2038,7 +2084,7 @@ async function joinDialog(s) {
   try {
     const link = S.base + ' ' + (await call('agent-key', { id: s.id })).key;
     const a = S.agents[s.id];
-    const had = Boolean(s.url || (a && a.joined));
+    const had = Boolean(s.url || (a && (a.joined || a.left)));
     const mode = (value, text) => el('label', {}, el('input', { type: 'radio', name: 'mode', value, checked: (value === 'join') === had, onchange: show }), text);
     const host = el('input', { type: 'text', placeholder: 'box.example.com', autocapitalize: 'off', autocomplete: 'off', spellcheck: 'false', oninput: show });
     const full = el('input', { type: 'checkbox', onchange: show });
