@@ -328,6 +328,27 @@ check "Reality-XHTTP 密钥和路径已更换" rk '.protocols["reality-xhttp"] a
 check "Hysteria2 混淆密码和 XHTTP-TLS 路径已更换" rk '(.protocols.hysteria2.obfsPassword != $b[0].hy) and (.protocols["xhttp-tls"].path != $b[0].xp)'
 check "端口和用户不变" rk '([.protocols[] | .port] == $b[0].ports) and (.users == $b[0].users)'
 check "重新生成后配置有效" xray_ok
+links_of() { jq -r '.nodes[] | [.title, .link] | @tsv' "$(find "${R}/etc/easyxray/subscribe" -name '*.json' | sort | head -1)"; }
+# 提示里说失效的链接确实变了，说仍然可用的确实没变
+rekey_truth() {
+    local log title old new
+    links_of >"${R}/links.a"
+    x rekey >"${R}/rekey.log" 2>&1 || return 1
+    links_of >"${R}/links.b"
+    while IFS=$'\t' read -r title old; do
+        new=$(awk -F'\t' -v t="${title}" '$1 == t {print $2}' "${R}/links.b")
+        if [[ "${old}" == "${new}" ]]; then log='旧链接仍然可用'; else log='旧链接已经失效'; fi
+        grep "${log}" "${R}/rekey.log" | grep -qE "(：|、)${title}(、|（|\$)" || return 1
+    done <"${R}/links.a"
+}
+x protocol set hysteria2 obfs off >/dev/null 2>&1
+check "没有混淆时，每个协议的提示和实际一致" rekey_truth
+check "没有混淆时 Hysteria2 和 VLESS-TLS-Vision 的旧链接仍可用" grep -q '旧链接仍然可用：Hysteria2、VLESS-TLS-Vision（' "${R}/rekey.log"
+x protocol set hysteria2 obfs on >/dev/null 2>&1
+check "开启混淆时，每个协议的提示和实际一致" rekey_truth
+check "开启混淆时 Hysteria2 的旧链接失效" bash -c "grep '旧链接已经失效' ${R}/rekey.log | grep -q Hysteria2"
+check "没有密钥的协议不能单独重新生成，并说明原因" bash -c "! bash ${HERE}/easyxray rekey vless-tls-vision >${R}/rekey.log 2>&1 && grep -q '更换凭据' ${R}/rekey.log"
+x protocol set hysteria2 obfs off >/dev/null 2>&1
 
 echo "与 Worker 同步用户"
 if command -v node >/dev/null 2>&1 && node -e 'require("node:sqlite")' 2>/dev/null; then

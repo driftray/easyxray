@@ -29,7 +29,7 @@
 - **运行安全**：Xray 以专用的 `easyxray` 用户运行，只授予监听低端口和创建 WARP 网卡两项权限。状态文件和证书私钥只有 root 和服务用户可读。系统的 MPTCP 默认关闭，Xray 不低于安全版本 v26.10.31（见 [XTLS/Xray-core#7291](https://github.com/XTLS/Xray-core/pull/7291)）。服务器做 MPTCP 多路聚合时可以用 `ezx mptcp on` 开启；自己在 sysctl 里设置过 `net.mptcp.enabled` 的，easyxray 不修改。
 - **防主动探测**：所有 TCP 端口对外都表现为同一个 Nginx 网站，使用同一张证书，同样支持 HTTP/2。Reality 未通过认证的连接转给本机 Nginx；XHTTP-TLS 由 Nginx 处理 TLS 后转发给 Xray；VLESS-TLS-Vision 按协商结果回落到 Nginx。
 - **少暴露端口**：推荐安装只启用两个协议。除 Reality-Vision 固定使用 443 外，其他协议的端口在指定范围内随机选择。
-- **独立的密钥**：Reality 密钥、shortId、XHTTP 路径和 Hysteria2 混淆密码都在安装时随机生成，怀疑泄露时可以随时重新生成。
+- **独立的密钥**：Reality 密钥、shortId、XHTTP 路径和 Hysteria2 混淆密码都在安装时随机生成，可以随时重新生成。
 - **多用户**：用户以邮箱区分，每个用户有独立的订阅地址。
 - **自动切换节点**：mihomo 订阅自带「自动选择」和「故障切换」，见[mihomo 策略组](#mihomo-策略组)。
 - **网页管理**（可选）：部署基于 Cloudflare Worker 的管理页面，集中管理一台或多台服务器，支持用量看板、用户管理、到期日、Telegram 通知、在线升级和多服务器合并订阅。见[网页管理与合并订阅](#网页管理与合并订阅)。
@@ -169,7 +169,7 @@ curl -fsSL https://raw.githubusercontent.com/driftray/easyxray/main/install.sh |
 | `--hy2-port 端口` | Hysteria2 的端口，不填时在 `16384-16402` 内随机选择 |
 | `--hy2-hop 起-止` | 打开 Hysteria2 端口跳跃，例如 `16384-16402` |
 | `--hy2-bandwidth 上行,下行` | Hysteria2 服务端带宽（Mbps），丢包率高的线路使用；写 `test` 时现场测速 |
-| `--version 版本` | 安装指定版本，例如 `--version v1.1.0`，不填时安装最新版本 |
+| `--version 版本` | 安装指定版本，例如 `--version v1.1.1`，不填时安装最新版本 |
 | `--restore 备份文件` | 从备份恢复，见[从备份恢复](#从备份恢复) |
 | `--no-domain` | 无域名安装，见[无域名安装](#无域名安装) |
 | `--target 域名` | 无域名安装的伪装域名，不填时自动推荐 |
@@ -367,7 +367,8 @@ Hysteria2 默认使用 BBR，不用填写带宽。丢包率高的线路需要服
 - 首次开启时自动分配端口并生成密钥；关闭后再开启，沿用原来的端口和密钥。
 - 有域名时 Reality-Vision 也可以关闭，关闭后 TCP 443 由 Nginx 直接提供伪装站和订阅，订阅地址不变；无域名模式不能关闭。至少要保留一个协议。
 - 开启新协议后，在云服务商的安全组中放行它的端口，然后在客户端中更新订阅。
-- 重新生成密钥会更换 Reality 密钥和 shortId、XHTTP 路径、Hysteria2 混淆密码，旧的分享链接全部失效。端口、用户和订阅地址不变，客户端更新订阅即可。怀疑分享链接泄露时使用。
+- 重新生成密钥会更换 Reality 密钥和 shortId、XHTTP 路径、Hysteria2 混淆密码，完成后逐个协议说明旧的分享链接是否失效。端口、用户和订阅地址不变，客户端更新订阅即可。
+- Hysteria2（未开启混淆）和 VLESS-TLS-Vision 只验证用户的 UUID，重新生成密钥后旧链接仍然可用。分享链接泄露时需要更换用户凭据：由 Worker 管理的用户在管理页面点「更换凭据」；本机用户先用 `ezx user add` 新建，再用 `ezx user del` 删除原来的，新用户的订阅地址也是新的。
 
 ### 4. 分流管理
 
@@ -395,7 +396,7 @@ Hysteria2 默认使用 BBR，不用填写带宽。丢包率高的线路需要服
 | 3 添加 WARP 规则 | 输入规则，多个用逗号分隔，写法见下表 |
 | 4 删除 WARP 规则 | 输入列表中的编号，可以一次删除多条，例如 `1,3` |
 | 5 直连 / 屏蔽规则 | 添加或删除走直连、或直接屏蔽的规则，写法相同 |
-| 6 QUIC 屏蔽 | 屏蔽 UDP 443，让浏览器改用 TCP 访问网站，默认开启 |
+| 6 QUIC 屏蔽 | 阻止经过代理访问目标 UDP 443，让使用 HTTP/3 的网站和应用改走 TCP，默认开启。对所有协议和用户生效，不影响客户端连接 Hysteria2 节点 |
 | 7 BT 屏蔽 | 默认开启，屏蔽 BT 下载。只能识别未加密的 BT 流量 |
 
 规则按「屏蔽 → 直连 → WARP」的顺序匹配，与添加的先后无关：同一个网站同时匹配多条规则时，前面的生效。例如 `geosite:cn` 走 WARP 时，可以添加直连规则 `example.cn`，让它不走 WARP。给 WARP 的域名规则开例外时请写域名，写 IP 段不起作用。
@@ -518,7 +519,7 @@ ezx geo update                        # 更新 geo 数据
 ezx geo auto off                      # 关闭 geo 数据自动更新（on 为开启）
 ezx mptcp on                          # 开启系统的 MPTCP（默认关闭，off 为关闭）
 ezx update                            # 更新 easyxray 到最新发布版本
-ezx update v1.1.0                     # 更新或换回指定版本
+ezx update v1.1.1                     # 更新或换回指定版本
 ezx xray version
 ezx xray use                          # 更新到 Xray 最新正式版（也可以写版本号），确认后切换，-y 不确认
 ezx log debug 30                      # 开启调试日志 30 分钟

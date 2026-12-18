@@ -601,7 +601,7 @@ console.log('全部服务器与添加服务器时选择用户');
   };
   const [first] = await Promise.all([ast(), ast()]);
   check('1.0 的数据库自动升级，原有用户保留且不是「全部服务器」', first.users.length === 1 && first.users[0].all === false);
-  check('升级只做一次', aenv.DB.sql.prepare("SELECT value FROM settings WHERE key = 'schema'").get().value === '3');
+  check('升级只做一次', aenv.DB.sql.prepare("SELECT value FROM settings WHERE key = 'schema'").get().value === '4');
   const s1 = (await (await apost('server-add', { name: 'A' })).json()).id;
   const syncA = await join(s1, 'a');
   await syncA([]);
@@ -693,6 +693,71 @@ console.log('退出与同步中断');
   check('重新接入后恢复正常', back.users.join() === 'alice@xray.fake' && !(await a()).left && (await a()).joined && !(await a()).stale);
   check('退出接口需要密钥，只接受 POST', (await call('/agent/leave', { method: 'POST', body: '{}' })).status === 401 && (await call('/agent/leave', { headers: { Authorization: 'Bearer ' + key } })).status === 405);
   Date.now = t0;
+}
+
+console.log('更换凭据');
+{
+  const renv = { DB: new MemD1(), ADMIN_PASSWORD: 'pw', TEST_CONNECT };
+  const bg = [];
+  const rctx = { waitUntil: (p) => bg.push(p) };
+  const A = { Authorization: 'Basic ' + btoa('admin:pw') };
+  const call = (p, o) => worker.fetch(new Request(ORIGIN + p, o), renv, rctx);
+  const rpost = async (a, b) => { const r = await call('/admin/api/' + a, { method: 'POST', headers: { ...A, 'X-Requested-With': 'easyxray' }, body: JSON.stringify(b || {}) }); await Promise.all(bg); return { status: r.status, ...(await r.json()) }; };
+  const rst = async () => (await call('/admin/api/state', { headers: A })).json();
+  // 模拟服务器：按名单增删用户，再次上报，直到一致；每次新建的用户凭据都不同
+  let serial = 0;
+  const servers = [];
+  for (const n of ['R1', 'R2', 'R3']) servers.push({ id: (await rpost('server-add', { name: n })).id, users: new Map(), host: n.toLowerCase() + '.example.com' });
+  for (const s of servers) s.key = (await rpost('agent-key', { id: s.id })).key;
+  const send = async (s, path = '/agent/sync') => (await call(path, { method: 'POST', headers: { Authorization: 'Bearer ' + s.key }, body: JSON.stringify({ version: '1.1.0', wake: 'https://' + s.host + '/s/' + 'a'.repeat(32) + '/wake', conflicts: [], users: [...s.users].map(([email, cred]) => ({ email, nodes: sampleNodes(email.split('@')[0], s.host).nodes.map((x) => ({ ...x, link: x.link.replace('://u@', '://' + cred + '@') })) })) }) })).json();
+  const sync = async (s) => {
+    for (let i = 0; i < 9; i++) {
+      const want = (await send(s)).users;
+      if (want.join() === [...s.users.keys()].sort().join()) return;
+      for (const e of s.users.keys()) if (!want.includes(e)) s.users.delete(e);
+      for (const e of want) if (!s.users.has(e)) s.users.set(e, 'cred' + ++serial);
+    }
+    throw new Error('一直不一致');
+  };
+  for (const s of servers) await sync(s);
+  await rpost('user-add', { name: 'alice', all: true });
+  await rpost('user-add', { name: 'bob', all: true });
+  for (const s of servers) await sync(s);
+  const cred = (s, n) => s.users.get(n + '@xray.fake');
+  const user = async (n) => (await rst()).users.find((u) => u.name === n);
+  const before = servers.map((s) => [cred(s, 'alice'), cred(s, 'bob')]);
+  const old = await user('alice');
+  const bobToken = (await user('bob')).token;
+  woken.length = 0;
+  check('更换凭据时唤醒所有服务器', (await rpost('user-rotate', { id: old.id })).ok && woken.length === 3);
+  let u = await user('alice');
+  check('旧订阅地址立即失效，列出还没有完成的服务器', u.token !== old.token && (await call('/s/' + old.token)).status === 404 && u.rotating.length === 3);
+  await sync(servers[0]);
+  u = await user('alice');
+  let st2 = await rst();
+  check('同步后凭据已更换，其他服务器还没有完成', cred(servers[0], 'alice') !== before[0][0] && u.rotating.length === 2 && !u.rotating.includes(servers[0].id) && !st2.agents[servers[0].id].pending && st2.agents[servers[1].id].pending);
+  check('其他用户的凭据和订阅地址不变', cred(servers[0], 'bob') === before[0][1] && (await user('bob')).token === bobToken);
+  await rpost('user-update', { id: u.id, note: '改备注', all: true });
+  check('更换期间修改用户不会取消更换', (await user('alice')).rotating.length === 2);
+  await sync(servers[1]);
+  check('第二台完成', cred(servers[1], 'alice') !== before[1][0] && (await user('alice')).rotating.join() === servers[2].id);
+  await send(servers[2], '/agent/leave');
+  check('没有更换就退出的服务器仍标明没有完成', (await user('alice')).rotating.join() === servers[2].id);
+  servers[2].key = (await rpost('agent-key', { id: servers[2].id })).key;
+  await sync(servers[2]);
+  u = await user('alice');
+  check('重新接入后完成更换', cred(servers[2], 'alice') !== before[2][0] && u.rotating.length === 0 && cred(servers[2], 'bob') === before[2][1]);
+  const links = decode(await (await call('/s/' + u.token)).text());
+  check('新订阅里都是新凭据', servers.every((s) => links.includes('://' + cred(s, 'alice') + '@')) && !before.some((x) => links.includes('://' + x[0] + '@')));
+  const now1 = cred(servers[0], 'alice');
+  for (const s of servers) await sync(s);
+  check('只更换一次', cred(servers[0], 'alice') === now1);
+  await rpost('user-enable', { id: u.id, enabled: false });
+  for (const s of servers) await sync(s);
+  await rpost('user-rotate', { id: u.id });
+  for (const s of servers) await sync(s);
+  check('停用的用户更换后仍是停用', !servers.some((s) => cred(s, 'alice')) && (await user('alice')).rotating.length === 0 && !(await user('alice')).active);
+  check('用户不存在时拒绝', (await rpost('user-rotate', { id: 'nope' })).status === 400);
 }
 
 console.log('时区');

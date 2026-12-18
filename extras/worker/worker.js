@@ -13,7 +13,7 @@
 // 部署方法见同目录的 README.md。
 
 // 管理页面自己的版本，和 easyxray 的版本无关。修改时同时改 VERSION 文件，已部署的页面靠它检查新版本
-const WORKER_VERSION = '2.2.1';
+const WORKER_VERSION = '2.3.0';
 const PROTOCOLS = [
   ['reality-vision', 'Reality-Vision'],
   ['hysteria2', 'Hysteria2'],
@@ -218,15 +218,15 @@ async function saveNodes(env, server, old, got) {
 
 // ---------- 用户与服务器同步（D1） ----------
 //
-// users 用户，all_servers 为 1 时包含全部服务器、以后添加的也自动加上。user_servers 用户在哪些服务器上，agents 接入的服务器（left_at 是退出的时间，stale 是同步中断的提醒进度：waiting 再等一次，alerted 已通知），user_nodes 服务器报上来的节点。
+// users 用户，all_servers 为 1 时包含全部服务器、以后添加的也自动加上。user_servers 用户在哪些服务器上（rotate 为 1 时正在更换凭据：名单里先不列出，等服务器删掉这个用户后再列出，重建时凭据就是新的），agents 接入的服务器（left_at 是退出的时间，stale 是同步中断的提醒进度：waiting 再等一次，alerted 已通知），user_nodes 服务器报上来的节点。
 // usage_last 每台服务器最近报上来的累计值，usage_daily 每天的用量（按设置的时区分天）。共用账户的用量记在 SHARED 名下。
 // 服务器实际有的用户（agents.reported）和应有的不同，就是还没同步，定时任务会再唤醒它。
 
-const SCHEMA_VERSION = 3;
+const SCHEMA_VERSION = 4;
 const SCHEMA = [
   'CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL)',
   "CREATE TABLE IF NOT EXISTS users (id TEXT PRIMARY KEY, name TEXT NOT NULL UNIQUE, note TEXT NOT NULL, token TEXT NOT NULL UNIQUE, enabled INTEGER NOT NULL, protocols TEXT, expires_at INTEGER, reminded TEXT NOT NULL DEFAULT '', created_at INTEGER NOT NULL, all_servers INTEGER NOT NULL DEFAULT 0)",
-  'CREATE TABLE IF NOT EXISTS user_servers (user_id TEXT NOT NULL, server_id TEXT NOT NULL, PRIMARY KEY (user_id, server_id))',
+  'CREATE TABLE IF NOT EXISTS user_servers (user_id TEXT NOT NULL, server_id TEXT NOT NULL, rotate INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (user_id, server_id))',
   "CREATE TABLE IF NOT EXISTS agents (server_id TEXT PRIMARY KEY, key_hash TEXT NOT NULL UNIQUE, wake_url TEXT NOT NULL DEFAULT '', reported TEXT NOT NULL DEFAULT '[]', conflicts TEXT NOT NULL DEFAULT '[]', version TEXT NOT NULL DEFAULT '', last_seen INTEGER NOT NULL DEFAULT 0, can_upgrade INTEGER NOT NULL DEFAULT 0, upgrade_state TEXT NOT NULL DEFAULT '', upgrade_id TEXT NOT NULL DEFAULT '', upgrade_error TEXT NOT NULL DEFAULT '', upgrade_at INTEGER NOT NULL DEFAULT 0, left_at INTEGER NOT NULL DEFAULT 0, stale TEXT NOT NULL DEFAULT '')",
   'CREATE TABLE IF NOT EXISTS user_nodes (server_id TEXT NOT NULL, name TEXT NOT NULL, nodes TEXT NOT NULL, updated_at INTEGER NOT NULL, PRIMARY KEY (server_id, name))',
   'CREATE TABLE IF NOT EXISTS usage_last (server_id TEXT NOT NULL, name TEXT NOT NULL, user_id TEXT NOT NULL, epoch TEXT NOT NULL, up INTEGER NOT NULL, down INTEGER NOT NULL, total_up INTEGER NOT NULL, total_down INTEGER NOT NULL, used_at INTEGER NOT NULL, PRIMARY KEY (server_id, name))',
@@ -261,7 +261,7 @@ async function prepareDb(env) {
   if (r && Number(r.value) >= SCHEMA_VERSION) return;
   await d.batch(SCHEMA.map((s) => d.prepare(s)));
   // 早期版本建的表没有这些列；已经有时会报重复，忽略
-  for (const col of ['users ADD COLUMN all_servers INTEGER NOT NULL DEFAULT 0', 'agents ADD COLUMN left_at INTEGER NOT NULL DEFAULT 0', "agents ADD COLUMN stale TEXT NOT NULL DEFAULT ''"]) {
+  for (const col of ['users ADD COLUMN all_servers INTEGER NOT NULL DEFAULT 0', 'agents ADD COLUMN left_at INTEGER NOT NULL DEFAULT 0', "agents ADD COLUMN stale TEXT NOT NULL DEFAULT ''", 'user_servers ADD COLUMN rotate INTEGER NOT NULL DEFAULT 0']) {
     await d.prepare('ALTER TABLE ' + col).run().catch((e) => {
       if (!/duplicate column/i.test(String(e && e.message))) throw e;
     });
@@ -289,7 +289,7 @@ async function sha256Hex(s) {
 
 // 一台服务器上应有的用户名
 async function wantedUsers(d, serverId) {
-  const r = await rows(d.prepare('SELECT u.name FROM users u JOIN user_servers s ON s.user_id = u.id WHERE s.server_id = ? AND ' + ACTIVE + ' ORDER BY u.name').bind(serverId, Date.now()));
+  const r = await rows(d.prepare('SELECT u.name FROM users u JOIN user_servers s ON s.user_id = u.id WHERE s.server_id = ? AND s.rotate = 0 AND ' + ACTIVE + ' ORDER BY u.name').bind(serverId, Date.now()));
   return r.map((x) => x.name);
 }
 
@@ -337,6 +337,10 @@ async function agent(req, env, ctx, path) {
     if (old.get(name) !== nodes) batch.push(d.prepare('INSERT OR REPLACE INTO user_nodes (server_id, name, nodes, updated_at) VALUES (?, ?, ?, ?)').bind(a.server_id, name, nodes, now));
   }
   for (const name of old.keys()) if (!reported.has(name)) batch.push(d.prepare('DELETE FROM user_nodes WHERE server_id = ? AND name = ?').bind(a.server_id, name));
+  // 正在更换凭据的用户已经从服务器上删掉：重新列进名单，让服务器重建
+  for (const u of await rows(d.prepare('SELECT u.id, u.name FROM users u JOIN user_servers s ON s.user_id = u.id WHERE s.server_id = ? AND s.rotate = 1').bind(a.server_id))) {
+    if (!reported.has(u.name)) batch.push(d.prepare('UPDATE user_servers SET rotate = 0 WHERE server_id = ? AND user_id = ?').bind(a.server_id, u.id));
+  }
   batch.push(...(await usageWrites(d, a.server_id, body.usage, body.shared, userName, now, cfg.tz)));
   if (path === '/agent/leave') {
     // 服务器退出：最后上报一次，然后作废密钥。用户留在服务器上，节点仍然可用，所以继续保留在订阅里
@@ -549,7 +553,7 @@ async function wake(env, serverIds) {
 // 各台接入的服务器是否已经同步：{ 服务器 id: { pending, conflicts, lastSeen, version, joined, host } }
 async function agentStates(d) {
   const wanted = {};
-  for (const r of await rows(d.prepare('SELECT s.server_id, u.name FROM users u JOIN user_servers s ON s.user_id = u.id WHERE ' + ACTIVE).bind(Date.now()))) {
+  for (const r of await rows(d.prepare('SELECT s.server_id, u.name FROM users u JOIN user_servers s ON s.user_id = u.id WHERE s.rotate = 0 AND ' + ACTIVE).bind(Date.now()))) {
     (wanted[r.server_id] = wanted[r.server_id] || []).push(r.name);
   }
   const out = {};
@@ -648,7 +652,11 @@ async function finishConversions(env, d, cfg) {
 
 async function listUsers(d, tz) {
   const servers = {};
-  for (const r of await rows(d.prepare('SELECT user_id, server_id FROM user_servers'))) (servers[r.user_id] = servers[r.user_id] || []).push(r.server_id);
+  const rotating = {};
+  for (const r of await rows(d.prepare('SELECT user_id, server_id, rotate FROM user_servers'))) {
+    (servers[r.user_id] = servers[r.user_id] || []).push(r.server_id);
+    if (r.rotate) (rotating[r.user_id] = rotating[r.user_id] || []).push(r.server_id);
+  }
   return (await rows(d.prepare('SELECT * FROM users ORDER BY created_at, name'))).map((u) => ({
     id: u.id,
     name: u.name,
@@ -661,6 +669,7 @@ async function listUsers(d, tz) {
     protocols: u.protocols ? JSON.parse(u.protocols) : null,
     all: Boolean(u.all_servers),
     servers: servers[u.id] || [],
+    rotating: rotating[u.id] || [], // 旧凭据还没有失效的服务器
   }));
 }
 
@@ -731,8 +740,9 @@ async function mutateUsers(env, ctx, cfg, action, b) {
       if (!user) return { error: '没有这个用户' };
       await d.batch([
         d.prepare('UPDATE users SET note = ?, protocols = ?, reminded = CASE WHEN expires_at IS ? THEN reminded ELSE \'\' END, expires_at = ?, all_servers = ? WHERE id = ?').bind(note, protocols && JSON.stringify(protocols), expiresAt, expiresAt, all ? 1 : 0, user.id),
-        d.prepare('DELETE FROM user_servers WHERE user_id = ?').bind(user.id),
-        ...servers.map((s) => d.prepare('INSERT INTO user_servers (user_id, server_id) VALUES (?, ?)').bind(user.id, s)),
+        // 只改有变化的，不影响正在更换的凭据
+        ...user.servers.filter((s) => !servers.includes(s)).map((s) => d.prepare('DELETE FROM user_servers WHERE user_id = ? AND server_id = ?').bind(user.id, s)),
+        ...servers.map((s) => d.prepare('INSERT OR IGNORE INTO user_servers (user_id, server_id) VALUES (?, ?)').bind(user.id, s)),
       ]);
       const before = user.servers;
       if ((user.expiresAt || null) !== expiresAt) return later([...new Set([...before, ...servers])]); // 可能从到期变成有效，或者相反
@@ -747,6 +757,16 @@ async function mutateUsers(env, ctx, cfg, action, b) {
       if (!user) return { error: '没有这个用户' };
       await d.prepare('UPDATE users SET token = ? WHERE id = ?').bind(randomHex(32), user.id).run();
       return { ok: true };
+    }
+    case 'user-rotate': {
+      // 订阅地址立即更换；节点凭据在各台服务器同步后更换。已经退出或者联系不上的服务器，等它下次同步
+      if (!user) return { error: '没有这个用户' };
+      if (cfg.subs.some((s) => s.convert === user.id)) return { error: '这个用户正在转换，完成后再操作' };
+      await d.batch([
+        d.prepare('UPDATE users SET token = ? WHERE id = ?').bind(randomHex(32), user.id),
+        d.prepare('UPDATE user_servers SET rotate = 1 WHERE user_id = ? AND server_id IN (SELECT server_id FROM agents WHERE last_seen > 0)').bind(user.id),
+      ]);
+      return later(user.servers);
     }
     case 'user-del': {
       if (!user) return { error: '没有这个用户' };
@@ -1681,6 +1701,7 @@ const daysLeft = (u) => (u.expiresAt ? Math.floor((u.expiresAt - Date.now()) / 8
 // 用户在一台服务器上的状态：[样式, 文字]
 function userOn(u, id) {
   const a = S.agents[id];
+  if (u.rotating.includes(id)) return ['warn', a && a.left ? '已退出，旧凭据仍有效' : a && a.stale ? '同步中断，旧凭据仍有效' : '正在更换凭据'];
   if (a && a.left) return ['', '已退出'];
   if (!a || !a.joined) return ['', '未接入'];
   if (a.conflicts.includes(u.name)) return ['bad', '同名冲突'];
@@ -1690,6 +1711,7 @@ function userOn(u, id) {
 function userState(u) {
   const all = u.servers.map((id) => userOn(u, id));
   if (all.some((x) => x[0] === 'bad')) return tag('bad', '有问题');
+  if (u.rotating.length) return tag('warn', '正在更换凭据');
   if (all.some((x) => x[0] === 'warn')) return tag('warn', '等待同步');
   if (!u.enabled) return tag('', '已停用');
   if (!u.active) return tag('', '已到期');
@@ -1856,6 +1878,7 @@ function notices() {
     else if (kind === 'bad') line('bad', s.name + '：' + (S.monitor[s.id] ? S.monitor[s.id].reason + '，' + ago(S.monitor[s.id].since) + '开始' : t), 'servers');
   }
   for (const u of S.users) {
+    if (u.rotating.length) line('warn', u.name + ' 的旧凭据在这些服务器上还没有失效：' + u.rotating.map(serverName).join('、'), 'users');
     const left = daysLeft(u);
     if (u.enabled && left !== null && left <= 7) line('warn', u.name + (left < 0 ? ' 已到期' : left === 0 ? ' 今天到期' : ' 还有 ' + left + ' 天到期'), 'users');
   }
@@ -2007,6 +2030,7 @@ function viewUsers() {
         el('div', { class: 'btns' },
           btn('修改', () => userDialog(u)),
           btn('重置订阅地址', () => ask('重置「' + u.name + '」的订阅地址？', '旧地址立即失效，需要把新地址发给对方。已经导入的节点不受影响。', '重置', () => then(call('user-token', { id: u.id }), '已重置，请把新地址发给对方'))),
+          btn('更换凭据', () => ask('更换「' + u.name + '」的凭据？', '订阅地址和节点凭据都会更换，用于链接泄露或设备丢失。旧订阅地址立即失效，旧节点在各台服务器同步后失效，需要把新地址发给对方重新导入。所在服务器上其他人的连接会短暂中断。', '更换', () => then(call('user-rotate', { id: u.id }), '正在更换，请把新地址发给对方', true))),
           u.enabled
             ? btn('停用', () => ask('停用「' + u.name + '」？', '节点和订阅都会失效，以后可以重新启用。所在服务器上其他人的连接会短暂中断。', '停用', () => then(call('user-enable', { id: u.id, enabled: false }), '已停用', true)))
             : btn('启用', () => act('user-enable', { id: u.id, enabled: true }, '已启用').then((r) => r && watch())),

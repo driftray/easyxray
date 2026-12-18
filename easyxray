@@ -546,7 +546,7 @@ cmd_route() {
         ;;
     quic)
         case "${2:-}" in
-        block) apply_change state_update '.routing.blockQUIC = true' && ok "已开启 QUIC 屏蔽" ;;
+        block) apply_change state_update '.routing.blockQUIC = true' && ok "已开启 QUIC 屏蔽：阻止经过代理访问目标 UDP 443（HTTP/3），不影响连接 Hysteria2 节点" ;;
         allow) apply_change state_update '.routing.blockQUIC = false' && ok "已关闭 QUIC 屏蔽" ;;
         *) die "用法：easyxray route quic block|allow" ;;
         esac
@@ -680,16 +680,33 @@ rekey_state() {
 
 cmd_rekey() {
     need_installed
-    local list=()
+    local list=() p before=() changed='' same=''
     if [[ -z "${1:-}" || "$1" == "all" ]]; then
         list=("${EZ_PROTOCOLS[@]}")
     else
         valid_protocol "$1"
+        declare -F "$(proto_fn "$1" secrets)" >/dev/null || die "$(proto_call "$1" title) 没有可以重新生成的密钥，它只验证用户的 UUID。$(rekey_user_hint)"
         list=("$1")
     fi
+    # 比较前后的分享链接，逐个协议说明旧链接是否失效
+    for p in "${list[@]}"; do
+        before+=("$(protocol_enabled "${p}" && proto_call "${p}" link uuid user)")
+    done
     apply_change rekey_state "${list[@]}" || return 1
-    ok "已重新生成密钥，旧的分享链接已经失效。请在客户端中更新订阅"
+    for p in "${!list[@]}"; do
+        [[ -n "${before[$p]}" ]] || continue
+        if [[ "$(proto_call "${list[$p]}" link uuid user)" != "${before[$p]}" ]]; then
+            changed+="${changed:+、}$(proto_call "${list[$p]}" title)"
+        else
+            same+="${same:+、}$(proto_call "${list[$p]}" title)"
+        fi
+    done
+    ok "已重新生成密钥，请在客户端中更新订阅"
+    [[ -z "${changed}" ]] || info "旧链接已经失效：${changed}"
+    [[ -z "${same}" ]] || warn "旧链接仍然可用：${same}（只验证用户的 UUID）。$(rekey_user_hint)"
 }
+
+rekey_user_hint() { printf '链接泄露时需要更换用户凭据：Worker 管理的用户在管理页面点「更换凭据」，本机用户用 ezx user add 新建后，再用 ezx user del 删除原来的'; }
 
 # ---------- 日志 ----------
 
@@ -1125,11 +1142,11 @@ menu_protocols() {
     else
         ui_row "${C_DIM}选择 1-5 开启或关闭协议；Hysteria2 开启后可以设置混淆、端口跳跃和带宽${C_RESET}"
     fi
-    ui_row "${C_DIM}怀疑分享链接泄露时可以重新生成密钥，客户端更新订阅即可${C_RESET}"
+    ui_row "${C_DIM}重新生成密钥后要更新订阅。链接泄露时还要更换用户凭据：Hysteria2（未开混淆）和 VLESS-TLS-Vision 只验证用户的 UUID${C_RESET}"
     ui_bottom
     idx=$(pick_one "请选择：" "${count}") || return 0
     if ((idx == 5)); then
-        confirm "重新生成后旧的分享链接全部失效，所有客户端都要更新订阅，确认" || return 0
+        confirm "重新生成后所有客户端都要更新订阅，确认" || return 0
         (cmd_rekey)
         ui_pause
         return 0
@@ -1307,7 +1324,7 @@ menu_routing() {
     ui_menu 0 "返回" "" ""
     ui_rule
     [[ "${warp}" == off ]] && ui_row "${C_DIM}开启 WARP 时默认分流 ${EZ_WARP_DEFAULT_RULES//,/、}${C_RESET}"
-    ui_row "${C_DIM}QUIC 屏蔽默认开启：网站的 HTTP/3 改走 TCP，分流更准确，Hysteria2 的 Brutal 也更有效${C_RESET}"
+    ui_row "${C_DIM}QUIC 屏蔽：阻止经过代理访问目标 UDP 443，使用 HTTP/3 的网站改走 TCP，分流更准确。不影响客户端连接 Hysteria2 节点${C_RESET}"
     ui_bottom
     choice=$(ui_ask "请选择：")
     # WARP 没开启时不显示 2-4
