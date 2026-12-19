@@ -34,7 +34,8 @@ target_probe_one() {
         return 0
     fi
     out=$(timeout 8 openssl s_client -connect "${d}:443" -servername "${d}" -tls1_3 -groups X25519 -alpn h2 </dev/null 2>/dev/null | LC_ALL=C tr -d "\000")
-    if ! grep -q 'TLSv1.3' <<<"${out}"; then
+    # 新版 OpenSSL 握手失败时也会输出 "Protocol: TLSv1.3"，只认握手成功的 "New, TLSv1.3" 这一行
+    if ! grep -q '^New, TLSv1\.3' <<<"${out}"; then
         printf '%s\t-\t不支持 TLS 1.3 + X25519\n' "${d}"
         return 0
     fi
