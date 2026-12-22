@@ -13,7 +13,7 @@
 // 部署方法见同目录的 README.md。
 
 // 管理页面自己的版本，和 easyxray 的版本无关。修改时同时改 VERSION 文件，已部署的页面靠它检查新版本
-const WORKER_VERSION = '2.3.0';
+const WORKER_VERSION = '2.3.1';
 const PROTOCOLS = [
   ['reality-vision', 'Reality-Vision'],
   ['hysteria2', 'Hysteria2'],
@@ -58,7 +58,7 @@ async function route(req, env, ctx) {
   const path = url.pathname;
   const m = path.match(/^\/s\/([0-9a-f]{32})(\/mihomo)?$/);
   if (m && (req.method === 'GET' || req.method === 'HEAD')) {
-    return subscription(env, m[1], Boolean(m[2]));
+    return subscription(env, m[1], Boolean(m[2]), /shadowrocket/i.test(req.headers.get('User-Agent') || ''));
   }
   if (path === '/agent/ping' || path === '/agent/sync' || path === '/agent/leave') return agent(req, env, ctx, path);
   if (path === '/admin' || path.startsWith('/admin/')) {
@@ -1029,7 +1029,7 @@ function renameMihomo(snippet, name) {
   return snippet.replace(/^ {2}- name: .*$/m, '  - name: ' + JSON.stringify(name)).replace(/\s+$/, '');
 }
 
-async function subscription(env, token, mihomo) {
+async function subscription(env, token, mihomo, shadowrocket) {
   if (!env.DB) return text('Not Found', 404);
   const cfg = await loadConfig(env);
   let sub = cfg.subs.find((s) => s.token === token);
@@ -1046,9 +1046,12 @@ async function subscription(env, token, mihomo) {
   // 一个节点都没有时返回错误，客户端会保留原来的节点
   if (nodes.length === 0) return text('暂时没有可用的节点', 503);
   const headers = { 'Cache-Control': 'no-store', 'profile-update-interval': '12' };
-  if (user) headers['subscription-userinfo'] = await userInfo(await db(env), user, cfg.tz);
+  const usage = user ? await monthUsage(await db(env), user, cfg.tz) : null;
+  // Shadowrocket 不会换算不限量的 subscription-userinfo，直接显示原文；改用它支持的 STATUS 行，放在节点前面
+  const status = usage && shadowrocket && !mihomo ? 'STATUS=' + usageText(usage, user, cfg.tz) + '\n' : '';
+  if (usage && !status) headers['subscription-userinfo'] = userInfo(usage, user);
   if (!mihomo) {
-    return new Response(base64Utf8(nodes.map((n) => n.link).join('\n') + '\n'), {
+    return new Response(base64Utf8(status + nodes.map((n) => n.link).join('\n') + '\n'), {
       headers: { ...headers, 'Content-Type': 'text/plain; charset=utf-8' },
     });
   }
@@ -1061,10 +1064,18 @@ async function subscription(env, token, mihomo) {
   });
 }
 
+// 用户本月的用量（字节）
+const monthUsage = (d, user, tz) =>
+  d.prepare('SELECT COALESCE(SUM(up), 0) AS up, COALESCE(SUM(down), 0) AS down FROM usage_daily WHERE user_id = ? AND day >= ?').bind(user.id, dayOf(Date.now(), tz).slice(0, 8) + '01').first();
+
 // 客户端据此显示本月用量和到期日；total=0 表示不限量
-async function userInfo(d, user, tz) {
-  const r = await d.prepare('SELECT COALESCE(SUM(up), 0) AS up, COALESCE(SUM(down), 0) AS down FROM usage_daily WHERE user_id = ? AND day >= ?').bind(user.id, dayOf(Date.now(), tz).slice(0, 8) + '01').first();
-  return 'upload=' + r.up + '; download=' + r.down + '; total=0' + (user.expiresAt ? '; expire=' + Math.floor(user.expiresAt / 1000) : '');
+const userInfo = (r, user) => 'upload=' + r.up + '; download=' + r.down + '; total=0' + (user.expiresAt ? '; expire=' + Math.floor(user.expiresAt / 1000) : '');
+
+// 同样的内容写成文字，用量是上传加下载，和管理页面一致
+function usageText(r, user, tz) {
+  const gb = (r.up + r.down) / 1024 ** 3;
+  const size = gb >= 1 ? gb.toFixed(2) + ' GB' : (gb * 1024).toFixed(gb * 1024 >= 10 ? 0 : 1) + ' MB';
+  return '本月已用 ' + size + (user.expiresAt ? '，到期日 ' + dayOf(user.expiresAt - 1, tz) : '');
 }
 
 // 策略组：自动选择（延迟最低）、故障切换（按服务器顺序用第一个能连上的）、每台服务器各一个自动选择

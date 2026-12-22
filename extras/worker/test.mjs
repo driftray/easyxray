@@ -402,6 +402,15 @@ await report(kkey, { usage: 'bad' });
 check('不正常的用量数据被忽略', (await userNamed('chen')).usage.total === 6.5 * GB);
 const info = (await req('/s/' + (await userNamed('chen')).token)).headers.get('subscription-userinfo');
 check('订阅带本月用量，不限期时没有到期时间', info === 'upload=' + 2.5 * GB + '; download=' + 4 * GB + '; total=0');
+const asRocket = async (token, tail = '') => req('/s/' + token + tail, { headers: { 'User-Agent': 'Shadowrocket/3488 CFNetwork/3896.200.61 Darwin/27.2.0 arm64' } });
+const rocketLines = async (token) => Buffer.from(await (await asRocket(token)).text(), 'base64').toString('utf8').trimEnd().split('\n');
+{
+  const token = (await userNamed('chen')).token;
+  const plain = Buffer.from(await (await req('/s/' + token)).text(), 'base64').toString('utf8').trimEnd().split('\n');
+  const lines = await rocketLines(token);
+  check('Shadowrocket 的用量写成文字，节点不变', lines[0] === 'STATUS=本月已用 6.50 GB' && lines.slice(1).join() === plain.join() && !plain.some((l) => l.startsWith('STATUS=')));
+  check('Shadowrocket 不再带原始字节数，mihomo 订阅仍然带', (await asRocket(token)).headers.get('subscription-userinfo') === null && (await asRocket(token, '/mihomo')).headers.get('subscription-userinfo') === info);
+}
 clock += 24 * 3600 * 1000; // 2027-01-01 01:00
 cu = (await userNamed('chen')).usage;
 check('新的一月从零开始，累计不变', cu.month === 0 && cu.total === 6.5 * GB);
@@ -413,6 +422,7 @@ await setExpiry('2027-01-10');
 await settle();
 check('到期时间是当天结束（北京时间）', (await userNamed('chen')).expires === '2027-01-10' && (await userNamed('chen')).expiresAt === Date.parse('2027-01-10T16:00:00Z'));
 check('订阅带到期时间', (await req('/s/' + chen.token)).headers.get('subscription-userinfo').endsWith('expire=' + Date.parse('2027-01-10T16:00:00Z') / 1000));
+check('Shadowrocket 显示用量和到期日', (await rocketLines(chen.token))[0] === 'STATUS=本月已用 0.0 MB，到期日 2027-01-10');
 await syncAgent(kkey); // 快进时间后服务器照常同步
 sent.length = 0;
 await cron();
