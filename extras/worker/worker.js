@@ -13,7 +13,7 @@
 // 部署方法见同目录的 README.md。
 
 // 管理页面自己的版本，和 easyxray 的版本无关。修改时同时改 VERSION 文件，已部署的页面靠它检查新版本
-const WORKER_VERSION = '2.4.0';
+const WORKER_VERSION = '2.4.1';
 const PROTOCOLS = [
   ['reality-vision', 'Reality-Vision'],
   ['hysteria2', 'Hysteria2'],
@@ -1009,14 +1009,15 @@ async function collectNodes(env, cfg, sub) {
 // 应急服务器（standby）在订阅里始终排在最后
 const standbyLast = (servers) => [...servers.filter((s) => !s.standby), ...servers.filter((s) => s.standby)];
 
-// 合并几台服务器的节点，只留允许的协议（null 为全部），节点名改成「服务器名_协议」，应急服务器是「服务器名_应急_协议」
+// 合并几台服务器的节点，只留允许的协议（null 为全部），节点名改成「服务器名_协议」，应急服务器是「服务器名_应急_协议」。
+// 应急服务器不受协议限制，列出全部节点
 function mergeNodes(servers, lists, protocols) {
   const used = new Set();
   const nodes = [];
   servers.forEach((s, i) => {
     const server = s.standby && !s.name.includes('应急') ? s.name + '_应急' : s.name;
     for (const n of lists[i]) {
-      if (protocols && !protocols.includes(n.protocol)) continue;
+      if (protocols && !s.standby && !protocols.includes(n.protocol)) continue;
       let name = server + '_' + n.label;
       for (let k = 2; used.has(name); k++) name = server + '_' + n.label + '_' + k;
       used.add(name);
@@ -2032,8 +2033,9 @@ function drawChart(svg, tip, list, days) {
 
 // ---------- 用户 ----------
 
-// 用户选的协议在这些服务器上都没有开启（例如无域名服务器只有 Reality）
-const noNodes = (u) => (u.protocols ? u.servers.filter((id) => S.agents[id] && S.agents[id].protocols.length && !S.agents[id].protocols.some((p) => u.protocols.includes(p))) : []);
+// 用户选的协议在这些服务器上都没有开启（例如无域名服务器只有 Reality）。应急服务器不受协议限制
+const isStandby = (id) => S.servers.some((s) => s.id === id && s.standby);
+const noNodes = (u) => (u.protocols ? u.servers.filter((id) => !isStandby(id) && S.agents[id] && S.agents[id].protocols.length && !S.agents[id].protocols.some((p) => u.protocols.includes(p))) : []);
 
 function viewUsers() {
   const joined = S.servers.some((s) => S.agents[s.id] && S.agents[s.id].joined);
@@ -2092,7 +2094,7 @@ function userDialog(u) {
     field('到期日（可选）', expires, '这一天结束后（' + S.tzName + '）自动停用，到期前 3 天发 Telegram 提醒。留空为不限期'),
     el('label', { class: 'switch' }, all, '全部服务器，以后添加的也自动加上'),
     servers,
-    checks('协议', S.protocols, u ? u.protocols : null, 'p', '只影响订阅里列出哪些节点'),
+    checks('协议', S.protocols, u ? u.protocols : null, 'p', '只影响订阅里列出哪些节点' + (S.servers.some((s) => s.standby) ? '。应急服务器不受限制，列出全部节点' : '')),
   ], u ? '保存' : '添加', (form) => then(
     call(u ? 'user-update' : 'user-add', { id: u ? u.id : undefined, name: name.value, note: note.value, expires: expires.value, all: all.checked, servers: picked(form, 's'), protocols: picked(form, 'p', true) })
       .then(() => { if (u) delete previews[u.id]; }), u ? '已保存' : '已添加，正在同步到服务器', true));
@@ -2148,7 +2150,7 @@ function viewServers() {
             mon ? ['问题', el('span', { class: 'err' }, mon.reason + '（' + ago(mon.since) + '开始）')] : null,
             ['用户同步', sync],
             joined && a.protocols.length ? ['协议', protoText(a.protocols)] : null,
-            s.standby ? ['应急', '不参与 mihomo 的「自动选择」，在「故障切换」中最后使用'] : null,
+            s.standby ? ['应急', '不受用户的协议限制，列出全部节点。不参与 mihomo 的「自动选择」，在「故障切换」中最后使用'] : null,
             joined ? ['easyxray', versionInfo(a)] : null,
             st ? ['共用节点', [st.ok ? null : el('div', { class: 'err' }, '拉取失败：' + st.error), st.nodes + ' 个，' + ago(st.fetchedAt) + '更新']] : null,
           ]),
@@ -2191,7 +2193,7 @@ function serverDialog(s) {
   dialog(s ? '修改服务器' : '添加服务器', [
     field('名称', name, '显示在节点名里，例如「日本_Hysteria2」'),
     el('label', { class: 'switch' }, standby, '作为应急服务器'),
-    el('div', { class: 'hint under' }, '节点名带「应急」，排在订阅最后。不参与 mihomo 的「自动选择」，在「故障切换」中最后使用'),
+    el('div', { class: 'hint under' }, '节点名带「应急」，排在订阅最后，不受用户的协议限制。不参与 mihomo 的「自动选择」，在「故障切换」中最后使用'),
     url ? field('共用节点的 JSON 订阅地址', url, '用于共用订阅') : null,
     pickUsers(s),
   ], s ? '保存' : '添加', async (form) => {
