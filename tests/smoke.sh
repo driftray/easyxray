@@ -9,6 +9,11 @@ trap 'rm -rf "${R}"' EXIT
 export EZ_ROOT="${R}" EZ_HOME="${HERE}" EZ_NO_SYSTEM=1 EZ_XRAY_BIN="${XRAY}"
 C="${R}/etc/easyxray/xray/config.json"
 pass=0 fail=0
+# 测试模式不监听端口，机器上其他程序占用 443 等端口时不应影响结果：让端口检查总是返回空闲
+mkdir -p "${R}/fakebin"
+printf '#!/bin/sh\nexit 0\n' >"${R}/fakebin/ss"
+chmod +x "${R}/fakebin/ss"
+export PATH="${R}/fakebin:${PATH}"
 
 x() { bash "${HERE}/easyxray" "$@"; }
 check() {
