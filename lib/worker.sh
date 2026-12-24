@@ -2,6 +2,7 @@
 # 接入 Worker：在 Worker 的管理页面统一增删用户，这台服务器照着同步（extras/worker）
 #   唤醒：Worker 有变化时访问 https://域名/s/<唤醒令牌>/wake，Nginx 记一行日志，systemd 发现日志变化后运行一次同步。
 #         唤醒请求里没有任何内容，用户名单由这台服务器用自己的密钥去 Worker 取
+#         无域名模式没有 Nginx，不能唤醒，只靠每 10 分钟的定时同步
 #   同步：上报由 Worker 管理的用户和他们的节点，取回应有的名单，不一致时增删，再上报一次
 #   用量：每次同步和停止 Xray 之前（包括服务器重启、证书续期）读取统计，累加到 usage.json，上报累计值，由 Worker 算出每天的用量
 #   升级：在管理页面点「升级」后，同步时会收到一个编号，随后运行 ezx update 并上报结果。
@@ -20,7 +21,8 @@ EZ_WORKER_DROPIN=/etc/systemd/system/easyxray.service.d
 EZ_API_PORT=31309
 
 worker_joined() { [[ -n "$(state_get '.worker.key')" ]]; }
-worker_wake_url() { printf 'https://%s/s/%s/wake' "$(state_get .domain)" "$(state_get .worker.wakeToken)"; }
+# 无域名模式没有唤醒地址，上报时改为提供公网 IP
+worker_wake_url() { no_domain || printf 'https://%s/s/%s/wake' "$(state_get .domain)" "$(state_get .worker.wakeToken)"; }
 
 # ---------- 配置片段 ----------
 
@@ -62,19 +64,21 @@ EOF
 
 # Nginx 校验配置前要有日志目录
 worker_prepare() {
-    worker_joined || return 0
+    worker_joined && ! no_domain || return 0
     mkdir -p "${EZ_WAKE}"
     chmod 755 "${EZ_WAKE}"
     printf 'ok\n' >"${EZ_WAKE}/ok"
     chmod 644 "${EZ_WAKE}/ok"
 }
 
-# 唤醒触发、每 10 分钟自查并上报用量。接入时创建，退出或卸载时删除（off）
+# 唤醒触发（无域名模式没有）、每 10 分钟自查并上报用量。接入时创建，退出或卸载时删除（off）
 worker_units() {
+    local units=(easyxray-worker.timer)
     no_system && return 0
     if [[ "${1:-}" == off ]] || ! worker_joined; then
         [[ -f "${EZ_WORKER_UNIT}.service" ]] || return 0
-        systemctl disable --now easyxray-worker.path easyxray-worker.timer >/dev/null 2>&1
+        [[ -f "${EZ_WORKER_UNIT}.path" ]] && units+=(easyxray-worker.path)
+        systemctl disable --now "${units[@]}" >/dev/null 2>&1
         rm -f "${EZ_WORKER_UNIT}".{service,path,timer} "${EZ_WORKER_DROPIN}/worker.conf"
         rmdir "${EZ_WORKER_DROPIN}" 2>/dev/null
         systemctl daemon-reload
@@ -92,7 +96,8 @@ StartLimitIntervalSec=0
 Type=oneshot
 ExecStart=${EZ_HOME}/easyxray worker sync
 EOF
-    cat >"${EZ_WORKER_UNIT}.path" <<EOF
+    no_domain || units+=(easyxray-worker.path)
+    no_domain || cat >"${EZ_WORKER_UNIT}.path" <<EOF
 [Unit]
 Description=收到 Worker 的唤醒后同步用户
 
@@ -121,7 +126,7 @@ EOF
 ExecStop=-+${EZ_HOME}/easyxray worker save-usage
 EOF
     systemctl daemon-reload
-    systemctl enable --now easyxray-worker.path easyxray-worker.timer >/dev/null 2>&1
+    systemctl enable --now "${units[@]}" >/dev/null 2>&1
 }
 
 # 配置变化后在后台重新上报节点；同步过程中自己触发的 apply 不用
@@ -293,9 +298,9 @@ worker_report() {
             [[ -f "${EZ_SUB}/${token}.json" ]] || continue
             jq -c --arg e "${email}" '{email: $e, nodes: .nodes}' "${EZ_SUB}/${token}.json"
         done < <(jq -r '.users[] | select(.managed) | [.email, .subToken] | @tsv' "${EZ_STATE}")
-    } | jq -sc --arg v "${EZ_VERSION}" --arg wake "$(worker_wake_url)" --argjson c "${conflicts}" \
+    } | jq -sc --arg v "${EZ_VERSION}" --arg wake "$(worker_wake_url)" --arg address "$(no_domain && state_get .address)" --argjson c "${conflicts}" \
         --argjson usage "$(jq -c .total "${EZ_USAGE}" 2>/dev/null || printf '{}')" --argjson up "$(worker_upgrade_report)" --arg shared "${shared}" \
-        '{version: $v, wake: $wake, users: ., conflicts: $c, usage: ($usage | del(.[$shared])), upgrade: $up}
+        '{version: $v, wake: $wake, address: $address, users: ., conflicts: $c, usage: ($usage | del(.[$shared])), upgrade: $up}
          + (if $usage[$shared] then {shared: $usage[$shared]} else {} end)'
 }
 
@@ -426,7 +431,6 @@ worker_offer_cleanup() {
 
 worker_join() {
     local url=${1%/} key=${2:-} first=''
-    no_domain && die "无域名模式不能接入 Worker"
     worker_check_args "${url}" "${key}"
     worker_joined || first=1
     # 先确认地址和密钥可用，再修改配置
@@ -436,6 +440,7 @@ worker_join() {
     worker_units
     worker_sync || { warn "已接入，但第一次同步没有成功，会自动重试"; return 1; }
     ok "已接入 ${url}，之后在 Worker 的管理页面添加和删除用户"
+    no_domain && info "无域名模式每 10 分钟同步一次，在管理页面上的改动最多约 10 分钟后生效；需要立即生效时运行 ezx worker sync"
     [[ -z "${first}" ]] || worker_offer_cleanup
 }
 

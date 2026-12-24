@@ -127,7 +127,13 @@ ez_doctor() {
         info "Worker"
         result=$(worker_last_sync)
         if [[ "${result}" == *失败* ]]; then doc_warn "用户同步：${result}"; else doc_ok "用户同步：${result}"; fi
-        if systemctl is-active --quiet easyxray-worker.path && systemctl is-active --quiet easyxray-worker.timer; then
+        if no_domain; then
+            if systemctl is-active --quiet easyxray-worker.timer; then
+                doc_ok "定时同步已开启，每 10 分钟一次（无域名模式不能唤醒）"
+            else
+                doc_bad "定时同步没有运行（运行 easyxray apply 修复）"
+            fi
+        elif systemctl is-active --quiet easyxray-worker.path && systemctl is-active --quiet easyxray-worker.timer; then
             doc_ok "唤醒和定时同步已开启"
         else
             doc_bad "唤醒或定时同步没有运行（运行 easyxray apply 修复）"

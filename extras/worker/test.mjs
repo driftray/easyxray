@@ -611,7 +611,7 @@ console.log('全部服务器与添加服务器时选择用户');
   };
   const [first] = await Promise.all([ast(), ast()]);
   check('1.0 的数据库自动升级，原有用户保留且不是「全部服务器」', first.users.length === 1 && first.users[0].all === false);
-  check('升级只做一次', aenv.DB.sql.prepare("SELECT value FROM settings WHERE key = 'schema'").get().value === '4');
+  check('升级只做一次', aenv.DB.sql.prepare("SELECT value FROM settings WHERE key = 'schema'").get().value === '5');
   const s1 = (await (await apost('server-add', { name: 'A' })).json()).id;
   const syncA = await join(s1, 'a');
   await syncA([]);
@@ -879,6 +879,79 @@ console.log('看板与页面版本');
   check('按用户合计，包含共用账户', g.users.u1[89] === 103 && g.users.u2[89] === 10 && g.users._shared[86] === 7);
   check('超出范围的不包含，没有用量的是 0', g.users.u1.reduce((a, b) => a + b, 0) === 108 && g.users.u1[50] === 0);
   check('用量接口需要登录', (await worker.fetch(new Request(ORIGIN + '/admin/api/usage'), benv, ctx)).status === 401);
+}
+
+console.log('无域名与应急服务器');
+{
+  const bg = [];
+  const nenv = { DB: new MemD1(), ADMIN_PASSWORD: 'pw', TEST_CONNECT, TELEGRAM_BOT_TOKEN: '1:secret' };
+  const nctx = { waitUntil: (p) => bg.push(p) };
+  const A = { Authorization: 'Basic ' + btoa('admin:pw') };
+  const call = (path, opts) => worker.fetch(new Request(ORIGIN + path, opts), nenv, nctx);
+  const npost = async (action, body) => (await call('/admin/api/' + action, { method: 'POST', headers: { ...A, 'X-Requested-With': 'easyxray' }, body: JSON.stringify(body) })).json();
+  const nst = async () => (await call('/admin/api/state', { headers: A })).json();
+  const IP = '192.0.2.10';
+  const nodesOf = (n, host) => sampleNodes(n, host).nodes.filter((x) => host !== IP || x.protocol === 'reality-vision');
+  const join = async (id, host, extra) => {
+    const { key } = await npost('agent-key', { id });
+    return async (names) => (await call('/agent/sync', { method: 'POST', headers: { Authorization: 'Bearer ' + key }, body: JSON.stringify({ version: '1.1.4', users: names.map((n) => ({ email: n + '@xray.fake', nodes: nodesOf(n, host) })), conflicts: [], ...extra }) })).json();
+  };
+  const messages = async () => { await Promise.all(bg.splice(0)); return sent.splice(0).map((x) => x.text); };
+  await npost('notify-save', { enabled: true, chatId: '42' });
+  // 应急服务器先添加，检查它仍然排在最后
+  const bid = (await npost('server-add', { name: 'box', standby: true })).id;
+  const jp = (await npost('server-add', { name: 'JP' })).id;
+  const syncBox = await join(bid, IP, { wake: '', address: IP });
+  const syncJp = await join(jp, 'jp.example.com', { wake: 'https://jp.example.com/s/' + 'a'.repeat(32) + '/wake', address: '' });
+  await syncBox([]);
+  await syncJp([]);
+  const told = await messages();
+  check('接入通知里无域名服务器显示 IP', told.some((t) => t.includes(IP + '（box）')) && told.some((t) => t.includes('jp.example.com（JP）')));
+  let s = await nst();
+  check('自动识别无域名服务器', s.agents[bid].noDomain && s.agents[bid].host === IP && s.agents[bid].joined && !s.agents[jp].noDomain);
+  woken.length = 0;
+  await npost('user-add', { name: 'alice', all: true });
+  await Promise.all(bg.splice(0));
+  check('只唤醒有域名的服务器，无域名的显示等待同步', woken.length === 1 && woken[0].includes('jp.example.com') && (await nst()).agents[bid].pending);
+  check('下次同步时取回名单', (await syncBox([])).users.join() === 'alice@xray.fake' && !(await syncBox(['alice'])).error && !(await nst()).agents[bid].pending);
+  await syncJp(['alice']);
+  s = await nst();
+  const token = s.users[0].token;
+  const names = decode(await (await call('/s/' + token)).text()).trim().split('\n').map((l) => decodeURIComponent(l.split('#')[1]));
+  check('应急节点排在最后，名称带「应急」', names.length === 4 && names[3] === 'box_应急_Reality-Vision' && names.slice(0, 3).every((n) => n.startsWith('JP_')));
+  const groupsOf = async (t) => {
+    const y = await (await call('/s/' + t + '/mihomo')).text();
+    return Object.fromEntries(y.slice(y.indexOf('proxy-groups:')).split(/^  - name: /m).slice(1).map((g) => [JSON.parse(g.split('\n')[0]), (g.match(/^ {6}- (".*")$/gm) || []).map((x) => JSON.parse(x.trim().slice(2)))]));
+  };
+  let g = await groupsOf(token);
+  check('自动选择不含应急节点，故障切换排在最后', g['自动选择'].length === 3 && !g['自动选择'].some((n) => n.includes('应急')) && g['故障切换'].at(-1) === 'box_应急_Reality-Vision');
+  check('仍然可以手动选择应急节点', g['节点选择'].includes('box_应急_Reality-Vision') && g['节点选择'].includes('box_应急_自动选择'));
+  await npost('user-add', { name: 'onlybox', servers: [bid] });
+  await syncBox(['alice', 'onlybox']);
+  g = await groupsOf((await nst()).users.find((u) => u.name === 'onlybox').token);
+  check('只有应急节点时自动选择仍然可用', g['自动选择'].join() === 'box_应急_Reality-Vision');
+  sites.length = 0;
+  tcpTried.length = 0;
+  sent.length = 0;
+  const cron = async () => { await worker.scheduled({}, nenv, nctx); return messages(); };
+  await cron();
+  check('掉线检查直接连 IP 的端口，不查网站', tcpTried.includes(IP + ':443') && sites.every((x) => !x.includes(IP)) && sites.some((x) => x.includes('jp.example.com')) && Object.keys((await nst()).monitor).length === 0);
+  closedTcp.add(IP + ':443');
+  const alerts = [];
+  for (let i = 0; i < 4; i++) alerts.push(...(await cron()));
+  check('端口连不上时通知，并显示 IP', alerts.length === 1 && alerts[0].startsWith('🔴 ' + IP + '（box）'));
+  closedTcp.clear();
+  await cron();
+  await npost('server-update', { id: bid, name: 'box' });
+  check('没有提交应急选项时保持不变', (await nst()).servers.find((x) => x.id === bid).standby === true);
+  await npost('server-update', { id: bid, name: 'box', standby: false });
+  g = await groupsOf(token);
+  check('取消应急后恢复正常顺序和名称', g['自动选择'][0] === 'box_Reality-Vision' && g['自动选择'].length === 4 && (await nst()).servers.find((x) => x.id === bid).standby === undefined);
+  await npost('server-update', { id: bid, name: '应急通道', standby: true });
+  check('名称已有「应急」时不重复', (await groupsOf(token))['故障切换'].at(-1) === '应急通道_Reality-Vision');
+  const bad = await join(bid, IP, { wake: '', address: '<script>' });
+  await bad(['alice']);
+  check('地址不是 IP 时忽略', (await nst()).agents[bid].host === '' && !(await nst()).agents[bid].noDomain);
 }
 
 console.log('Cloudflare Access 登录');

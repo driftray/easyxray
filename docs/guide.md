@@ -165,11 +165,11 @@ curl -fsSL https://raw.githubusercontent.com/driftray/easyxray/main/install.sh |
 | `--protocols a,b` | 指定要安装的协议，例如 `--protocols reality-vision,xhttp-tls`。无域名安装必须包含 `reality-vision` |
 | `--port-range 起-止` | 随机端口的范围，默认 `8000-8100` |
 | `--email 邮箱` | 第一个用户的邮箱，不填时自动生成 `随机前缀@xray.fake` |
-| `--worker 地址 密钥` | 安装后接入 Worker，不创建本机用户。完整的命令在 Worker 管理页面添加服务器时显示。已经安装时只接入。不能和 `--email`、`--no-domain` 同时使用 |
+| `--worker 地址 密钥` | 安装后接入 Worker，不创建本机用户。完整的命令在 Worker 管理页面添加服务器时显示。已经安装时只接入。不能和 `--email` 同时使用 |
 | `--hy2-port 端口` | Hysteria2 的端口，不填时在 `16384-16402` 内随机选择 |
 | `--hy2-hop 起-止` | 打开 Hysteria2 端口跳跃，例如 `16384-16402` |
 | `--hy2-bandwidth 上行,下行` | Hysteria2 服务端带宽（Mbps），丢包率高的线路使用；写 `test` 时现场测速 |
-| `--version 版本` | 安装指定版本，例如 `--version v1.1.1`，不填时安装最新版本 |
+| `--version 版本` | 安装指定版本，例如 `--version v1.1.3`，不填时安装最新版本 |
 | `--restore 备份文件` | 从备份恢复，见[从备份恢复](#从备份恢复) |
 | `--no-domain` | 无域名安装，见[无域名安装](#无域名安装) |
 | `--target 域名` | 无域名安装的伪装域名，不填时自动推荐 |
@@ -179,7 +179,7 @@ curl -fsSL https://raw.githubusercontent.com/driftray/easyxray/main/install.sh |
 
 ### 无域名安装
 
-不推荐，只在没有域名时使用。只安装 Reality，借用第三方网站伪装，比使用自己的域名更容易被识别：
+在没有域名或需要应急通道时使用，日常使用推荐域名安装。只安装 Reality，借用第三方网站伪装，比使用自己的域名更容易被识别：
 
 ```bash
 bash install.sh --no-domain                                  # 只装 Reality-Vision，自动推荐伪装域名
@@ -188,7 +188,9 @@ bash install.sh --no-domain --full --target www.example.com  # 加上 Reality-XH
 
 也可以在安装菜单中选择「3 无域名安装」。伪装域名需要支持 TLS 1.3 和 HTTP/2，且不在 Cloudflare 后面，可以用 `ezx target probe [域名]` 探测，`ezx target set 域名` 更换。未通过认证的回落连接传输一定量后会限速，限速参数每台服务器各不相同。
 
-限制：只能用 Reality 协议；没有订阅地址，需要逐条导入分享链接；改用域名需要完全卸载后重新安装。
+可以接入 Worker（需要 easyxray 1.1.4 和管理页面 2.4.0 或更新版本），节点会出现在用户的订阅里。每 10 分钟同步一次，运行 `ezx worker sync` 立即同步。
+
+限制：只能用 Reality 协议；本机不提供订阅地址，没有接入 Worker 时需要逐条导入分享链接；改用域名需要完全卸载后重新安装。
 
 ### 手动安装
 
@@ -326,7 +328,7 @@ Hysteria2 默认使用 BBR，不用填写带宽。丢包率高的线路需要服
 |---|---|
 | 1 添加用户 | 输入邮箱，直接回车则自动生成 `随机前缀@xray.fake`，添加后显示该用户的订阅 |
 | 2 删除用户 | 输入用户编号并确认，该用户从所有协议中删除，订阅地址同时失效。至少保留一个用户 |
-| 3 接入 Worker | 粘贴 Worker 管理页面上显示的命令，之后在那里统一管理用户。有本机用户时询问是否删除，默认保留。无域名模式不支持 |
+| 3 接入 Worker | 粘贴 Worker 管理页面上显示的命令，之后在那里统一管理用户。有本机用户时询问是否删除，默认保留 |
 | 3 立即同步 | 接入 Worker 后显示。立即与 Worker 同步一次用户和用量 |
 | 4 退出 Worker | 接入 Worker 后显示。不再同步，并通知管理页面；Worker 添加的用户保留在这台服务器上，重新接入同一个 Worker 时自动恢复管理 |
 | 5 关闭从管理页面升级 | 接入 Worker 后显示。关闭后，管理页面不能升级这台服务器的 easyxray；再选一次重新允许 |
@@ -519,7 +521,7 @@ ezx geo update                        # 更新 geo 数据
 ezx geo auto off                      # 关闭 geo 数据自动更新（on 为开启）
 ezx mptcp on                          # 开启系统的 MPTCP（默认关闭，off 为关闭）
 ezx update                            # 更新 easyxray 到最新发布版本
-ezx update v1.1.1                     # 更新或换回指定版本
+ezx update v1.1.3                     # 更新或换回指定版本
 ezx xray version
 ezx xray use                          # 更新到 Xray 最新正式版（也可以写版本号），确认后切换，-y 不确认
 ezx log debug 30                      # 开启调试日志 30 分钟

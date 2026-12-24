@@ -13,7 +13,7 @@
 // 部署方法见同目录的 README.md。
 
 // 管理页面自己的版本，和 easyxray 的版本无关。修改时同时改 VERSION 文件，已部署的页面靠它检查新版本
-const WORKER_VERSION = '2.3.1';
+const WORKER_VERSION = '2.4.0';
 const PROTOCOLS = [
   ['reality-vision', 'Reality-Vision'],
   ['hysteria2', 'Hysteria2'],
@@ -222,12 +222,12 @@ async function saveNodes(env, server, old, got) {
 // usage_last 每台服务器最近报上来的累计值，usage_daily 每天的用量（按设置的时区分天）。共用账户的用量记在 SHARED 名下。
 // 服务器实际有的用户（agents.reported）和应有的不同，就是还没同步，定时任务会再唤醒它。
 
-const SCHEMA_VERSION = 4;
+const SCHEMA_VERSION = 5;
 const SCHEMA = [
   'CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL)',
   "CREATE TABLE IF NOT EXISTS users (id TEXT PRIMARY KEY, name TEXT NOT NULL UNIQUE, note TEXT NOT NULL, token TEXT NOT NULL UNIQUE, enabled INTEGER NOT NULL, protocols TEXT, expires_at INTEGER, reminded TEXT NOT NULL DEFAULT '', created_at INTEGER NOT NULL, all_servers INTEGER NOT NULL DEFAULT 0)",
   'CREATE TABLE IF NOT EXISTS user_servers (user_id TEXT NOT NULL, server_id TEXT NOT NULL, rotate INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (user_id, server_id))',
-  "CREATE TABLE IF NOT EXISTS agents (server_id TEXT PRIMARY KEY, key_hash TEXT NOT NULL UNIQUE, wake_url TEXT NOT NULL DEFAULT '', reported TEXT NOT NULL DEFAULT '[]', conflicts TEXT NOT NULL DEFAULT '[]', version TEXT NOT NULL DEFAULT '', last_seen INTEGER NOT NULL DEFAULT 0, can_upgrade INTEGER NOT NULL DEFAULT 0, upgrade_state TEXT NOT NULL DEFAULT '', upgrade_id TEXT NOT NULL DEFAULT '', upgrade_error TEXT NOT NULL DEFAULT '', upgrade_at INTEGER NOT NULL DEFAULT 0, left_at INTEGER NOT NULL DEFAULT 0, stale TEXT NOT NULL DEFAULT '')",
+  "CREATE TABLE IF NOT EXISTS agents (server_id TEXT PRIMARY KEY, key_hash TEXT NOT NULL UNIQUE, wake_url TEXT NOT NULL DEFAULT '', address TEXT NOT NULL DEFAULT '', reported TEXT NOT NULL DEFAULT '[]', conflicts TEXT NOT NULL DEFAULT '[]', version TEXT NOT NULL DEFAULT '', last_seen INTEGER NOT NULL DEFAULT 0, can_upgrade INTEGER NOT NULL DEFAULT 0, upgrade_state TEXT NOT NULL DEFAULT '', upgrade_id TEXT NOT NULL DEFAULT '', upgrade_error TEXT NOT NULL DEFAULT '', upgrade_at INTEGER NOT NULL DEFAULT 0, left_at INTEGER NOT NULL DEFAULT 0, stale TEXT NOT NULL DEFAULT '')",
   'CREATE TABLE IF NOT EXISTS user_nodes (server_id TEXT NOT NULL, name TEXT NOT NULL, nodes TEXT NOT NULL, updated_at INTEGER NOT NULL, PRIMARY KEY (server_id, name))',
   'CREATE TABLE IF NOT EXISTS usage_last (server_id TEXT NOT NULL, name TEXT NOT NULL, user_id TEXT NOT NULL, epoch TEXT NOT NULL, up INTEGER NOT NULL, down INTEGER NOT NULL, total_up INTEGER NOT NULL, total_down INTEGER NOT NULL, used_at INTEGER NOT NULL, PRIMARY KEY (server_id, name))',
   'CREATE TABLE IF NOT EXISTS usage_daily (day TEXT NOT NULL, user_id TEXT NOT NULL, server_id TEXT NOT NULL, up INTEGER NOT NULL, down INTEGER NOT NULL, PRIMARY KEY (day, user_id, server_id))',
@@ -261,7 +261,7 @@ async function prepareDb(env) {
   if (r && Number(r.value) >= SCHEMA_VERSION) return;
   await d.batch(SCHEMA.map((s) => d.prepare(s)));
   // 早期版本建的表没有这些列；已经有时会报重复，忽略
-  for (const col of ['users ADD COLUMN all_servers INTEGER NOT NULL DEFAULT 0', 'agents ADD COLUMN left_at INTEGER NOT NULL DEFAULT 0', "agents ADD COLUMN stale TEXT NOT NULL DEFAULT ''", 'user_servers ADD COLUMN rotate INTEGER NOT NULL DEFAULT 0']) {
+  for (const col of ["agents ADD COLUMN address TEXT NOT NULL DEFAULT ''", 'users ADD COLUMN all_servers INTEGER NOT NULL DEFAULT 0', 'agents ADD COLUMN left_at INTEGER NOT NULL DEFAULT 0', "agents ADD COLUMN stale TEXT NOT NULL DEFAULT ''", 'user_servers ADD COLUMN rotate INTEGER NOT NULL DEFAULT 0']) {
     await d.prepare('ALTER TABLE ' + col).run().catch((e) => {
       if (!/duplicate column/i.test(String(e && e.message))) throw e;
     });
@@ -321,8 +321,9 @@ async function agent(req, env, ctx, path) {
   const server = cfg.servers.find((s) => s.id === a.server_id);
   const wake = String(body.wake || '');
   const wakeOk = /^https:\/\/[A-Za-z0-9.-]+(:\d+)?\/s\/[0-9a-f]{32}\/wake$/.test(wake);
-
-  const label = server && serverLabel(server, wakeOk ? wake : a.wake_url);
+  // 无域名模式的服务器没有唤醒地址，只报公网 IP，靠每 10 分钟的定时同步
+  const address = !wakeOk && /^\d{1,3}(\.\d{1,3}){3}$/.test(body.address) ? body.address : '';
+  const label = server && serverLabel(server, agentHost(wakeOk || address ? { wake_url: wakeOk ? wake : '', address } : a));
 
   // 只写有变化的内容，节省 D1 写入次数
   const old = new Map((await rows(d.prepare('SELECT name, nodes FROM user_nodes WHERE server_id = ?').bind(a.server_id))).map((x) => [x.name, x.nodes]));
@@ -330,8 +331,8 @@ async function agent(req, env, ctx, path) {
   const up = body.upgrade && typeof body.upgrade === 'object' ? body.upgrade : {};
   const batch = [
     d
-      .prepare('UPDATE agents SET wake_url = ?, reported = ?, conflicts = ?, version = ?, last_seen = ?, can_upgrade = ?, left_at = 0 WHERE server_id = ?')
-      .bind(wakeOk ? wake : '', JSON.stringify([...reported.keys()].sort()), JSON.stringify(conflicts.sort()), String(body.version || '').slice(0, 20), now, up.allowed === true ? 1 : 0, a.server_id),
+      .prepare('UPDATE agents SET wake_url = ?, address = ?, reported = ?, conflicts = ?, version = ?, last_seen = ?, can_upgrade = ?, left_at = 0 WHERE server_id = ?')
+      .bind(wakeOk ? wake : '', address, JSON.stringify([...reported.keys()].sort()), JSON.stringify(conflicts.sort()), String(body.version || '').slice(0, 20), now, up.allowed === true ? 1 : 0, a.server_id),
   ];
   for (const [name, nodes] of reported) {
     if (old.get(name) !== nodes) batch.push(d.prepare('INSERT OR REPLACE INTO user_nodes (server_id, name, nodes, updated_at) VALUES (?, ?, ?, ?)').bind(a.server_id, name, nodes, now));
@@ -393,8 +394,8 @@ async function failUpgrade(d, cfg, serverId, error) {
     d.prepare("UPDATE agents SET upgrade_state = 'stopped' WHERE upgrade_state = 'queued'"),
   ]);
   const server = cfg.servers.find((s) => s.id === serverId);
-  const a = await d.prepare('SELECT wake_url FROM agents WHERE server_id = ?').bind(serverId).first();
-  return '⚠️ ' + (server ? serverLabel(server, a && a.wake_url) : serverId) + ' 升级 easyxray 失败\n' + error + (waiting ? '\n后面 ' + waiting + ' 台没有升级' : '');
+  const a = await d.prepare('SELECT wake_url, address FROM agents WHERE server_id = ?').bind(serverId).first();
+  return '⚠️ ' + (server ? serverLabel(server, agentHost(a)) : serverId) + ' 升级 easyxray 失败\n' + error + (waiting ? '\n后面 ' + waiting + ' 台没有升级' : '');
 }
 
 // 没有正在升级的服务器时，从排队的里面取下一台，返回它的 id
@@ -550,7 +551,7 @@ async function wake(env, serverIds) {
   );
 }
 
-// 各台接入的服务器是否已经同步：{ 服务器 id: { pending, conflicts, lastSeen, version, joined, host } }
+// 各台接入的服务器是否已经同步：{ 服务器 id: { pending, conflicts, lastSeen, version, joined, host, noDomain } }
 async function agentStates(d) {
   const wanted = {};
   for (const r of await rows(d.prepare('SELECT s.server_id, u.name FROM users u JOIN user_servers s ON s.user_id = u.id WHERE s.rotate = 0 AND ' + ACTIVE).bind(Date.now()))) {
@@ -560,7 +561,7 @@ async function agentStates(d) {
   for (const a of await rows(d.prepare('SELECT * FROM agents'))) {
     const conflicts = JSON.parse(a.conflicts);
     const want = (wanted[a.server_id] || []).filter((n) => !conflicts.includes(n)).sort();
-    out[a.server_id] = { pending: !a.left_at && JSON.stringify(want) !== a.reported, left: a.left_at, stale: a.last_seen > 0 && !a.left_at && Date.now() - a.last_seen > STALE_MS, staleNotice: a.stale, reported: JSON.parse(a.reported), conflicts, lastSeen: a.last_seen, host: a.wake_url ? new URL(a.wake_url).host : '', version: a.version, joined: a.last_seen > 0 && !a.left_at, canUpgrade: Boolean(a.can_upgrade), upgrade: a.upgrade_state, upgradeError: a.upgrade_error };
+    out[a.server_id] = { pending: !a.left_at && JSON.stringify(want) !== a.reported, left: a.left_at, stale: a.last_seen > 0 && !a.left_at && Date.now() - a.last_seen > STALE_MS, staleNotice: a.stale, reported: JSON.parse(a.reported), conflicts, lastSeen: a.last_seen, host: agentHost(a), noDomain: Boolean(a.address), version: a.version, joined: a.last_seen > 0 && !a.left_at, canUpgrade: Boolean(a.can_upgrade), upgrade: a.upgrade_state, upgradeError: a.upgrade_error };
   }
   return out;
 }
@@ -579,10 +580,12 @@ async function maintainUsers(env) {
   await d.prepare('DELETE FROM usage_daily WHERE day < ?').bind(dayOf(Date.now() - KEEP_DAYS * DAY_MS, cfg.tz)).run();
 }
 
-// 通知里用「域名（名称）」表示服务器，还不知道域名时只用名称。wakeUrl 是它的唤醒地址
-function serverLabel(server, wakeUrl) {
-  const url = wakeUrl || server.url;
-  const host = url ? new URL(url).hostname : server.name;
+// 接入的服务器的域名，无域名模式是 IP；a 是 agents 表里的一行
+const agentHost = (a) => (a && a.wake_url ? new URL(a.wake_url).host : (a && a.address) || '');
+
+// 通知里用「域名（名称）」表示服务器，还不知道域名时只用名称
+function serverLabel(server, agentAddress) {
+  const host = agentAddress ? agentAddress.replace(/:\d+$/, '') : server.url ? new URL(server.url).hostname : server.name;
   return host === server.name ? host : host + '（' + server.name + '）';
 }
 
@@ -601,13 +604,13 @@ async function remindStale(env, d, cfg, states) {
     if (!a) continue;
     let next = a.staleNotice;
     if (!a.stale) {
-      if (next === 'alerted' && !a.left && (await notify(env, cfg, '🟢 ' + serverLabel(server, a.host && 'https://' + a.host) + ' 已恢复同步'))) continue;
+      if (next === 'alerted' && !a.left && (await notify(env, cfg, '🟢 ' + serverLabel(server, a.host) + ' 已恢复同步'))) continue;
       next = '';
     } else if (next === '' && !down[server.id]) {
       next = 'waiting';
     } else if (next === 'waiting') {
       if (down[server.id]) next = '';
-      else if (await notify(env, cfg, '🟠 ' + serverLabel(server, a.host && 'https://' + a.host) + ' 同步中断\n最近同步：' + localTime(a.lastSeen, cfg.tz) + '\n节点可能仍然可用，但用户的改动不会生效。请在服务器上运行 ezx doctor')) continue;
+      else if (await notify(env, cfg, '🟠 ' + serverLabel(server, a.host) + ' 同步中断\n最近同步：' + localTime(a.lastSeen, cfg.tz) + '\n节点可能仍然可用，但用户的改动不会生效。请在服务器上运行 ezx doctor')) continue;
       else next = 'alerted';
     }
     if (next !== a.staleNotice) await d.prepare('UPDATE agents SET stale = ? WHERE server_id = ?').bind(next, server.id).run();
@@ -677,7 +680,7 @@ async function listUsers(d, tz) {
 async function userNodes(env, cfg, user) {
   const d = await db(env);
   const saved = new Map((await rows(d.prepare('SELECT server_id, nodes FROM user_nodes WHERE name = ?').bind(user.name))).map((x) => [x.server_id, JSON.parse(x.nodes)]));
-  const servers = cfg.servers.filter((s) => user.servers.includes(s.id) && saved.has(s.id));
+  const servers = standbyLast(cfg.servers).filter((s) => user.servers.includes(s.id) && saved.has(s.id));
   return mergeNodes(servers, servers.map((s) => saved.get(s.id)), user.protocols);
 }
 
@@ -858,7 +861,7 @@ async function monitor(env) {
     const { got, problems } = await inspect(env, cfg, server, agents[server.id], old);
     if (got && (!old || Date.now() - old.checkedAt >= CRON_REFRESH_MS || (!got.error && !old.ok))) await saveNodes(env, server, old, got);
     const st = states[server.id];
-    const label = serverLabel(server, agents[server.id] && 'https://' + agents[server.id].host);
+    const label = serverLabel(server, agents[server.id] && agents[server.id].host);
     if (problems.length === 0) {
       if (st && st.alerted) messages.push({ id: server.id, text: '🟢 ' + label + ' 已恢复\n中断约 ' + duration(Date.now() - st.since) });
       else delete states[server.id];
@@ -894,18 +897,18 @@ const sharedCache = (all, server) => {
   return c && c.url === server.url ? c : null;
 };
 
-// 接入的服务器要检查什么：{ 服务器 id: { host, nodes } }，节点取自其中一个用户
+// 接入的服务器要检查什么：{ 服务器 id: { host, site, nodes } }，节点取自其中一个用户。无域名模式没有网站，只查端口
 async function checkTargets(env) {
   const d = await db(env);
   const nodes = new Map((await rows(d.prepare('SELECT server_id, nodes FROM user_nodes GROUP BY server_id'))).map((x) => [x.server_id, JSON.parse(x.nodes)]));
-  return Object.fromEntries((await rows(d.prepare("SELECT server_id, wake_url FROM agents WHERE wake_url != ''"))).map((a) => [a.server_id, { host: new URL(a.wake_url).host, nodes: nodes.get(a.server_id) || [] }]));
+  return Object.fromEntries((await rows(d.prepare("SELECT server_id, wake_url, address FROM agents WHERE wake_url != '' OR address != ''"))).map((a) => [a.server_id, { host: agentHost(a), site: a.wake_url !== '', nodes: nodes.get(a.server_id) || [] }]));
 }
 
 // 检查一台服务器的网站和各 TCP 端口。用到共用节点的拉取 JSON 订阅，同时更新节点；拉取失败时用上次的节点来试端口。
 // 还没有接入、也没有共用节点的不检查
 async function inspect(env, cfg, server, target, old) {
   const got = usesShared(cfg, server, Boolean(target)) ? await pull(server) : null;
-  const site = got ? got.error : target ? await siteError(target.host) : '';
+  const site = got ? got.error : target && target.site ? await siteError(target.host) : '';
   const problems = site ? ['网站：' + site] : [];
   const nodes = [...(target ? target.nodes : []), ...(got ? (got.error ? (old ? old.nodes : []) : got.nodes) : [])];
   const closed = await closedPorts(env, nodes);
@@ -997,23 +1000,27 @@ async function sendTelegram(env, chatId, message) {
 // ---------- 订阅 ----------
 
 async function collectNodes(env, cfg, sub) {
-  const servers = cfg.servers.filter((s) => s.url && (!sub.servers || sub.servers.includes(s.id)));
+  const servers = standbyLast(cfg.servers).filter((s) => s.url && (!sub.servers || sub.servers.includes(s.id)));
   const all = await allSettings(env);
   const results = await Promise.all(servers.map((s) => getNodes(env, s, sharedCache(all, s))));
   return mergeNodes(servers, results.map((r) => r.nodes), sub.protocols);
 }
 
-// 合并几台服务器的节点，只留允许的协议（null 为全部），节点名改成「服务器名_协议」
+// 应急服务器（standby）在订阅里始终排在最后
+const standbyLast = (servers) => [...servers.filter((s) => !s.standby), ...servers.filter((s) => s.standby)];
+
+// 合并几台服务器的节点，只留允许的协议（null 为全部），节点名改成「服务器名_协议」，应急服务器是「服务器名_应急_协议」
 function mergeNodes(servers, lists, protocols) {
   const used = new Set();
   const nodes = [];
   servers.forEach((s, i) => {
+    const server = s.standby && !s.name.includes('应急') ? s.name + '_应急' : s.name;
     for (const n of lists[i]) {
       if (protocols && !protocols.includes(n.protocol)) continue;
-      let name = s.name + '_' + n.label;
-      for (let k = 2; used.has(name); k++) name = s.name + '_' + n.label + '_' + k;
+      let name = server + '_' + n.label;
+      for (let k = 2; used.has(name); k++) name = server + '_' + n.label + '_' + k;
       used.add(name);
-      nodes.push({ server: s.name, protocol: n.protocol, name, link: renameLink(n.link, name), mihomo: renameMihomo(n.mihomo, name) });
+      nodes.push({ server, standby: Boolean(s.standby), protocol: n.protocol, name, link: renameLink(n.link, name), mihomo: renameMihomo(n.mihomo, name) });
     }
   });
   return nodes;
@@ -1078,7 +1085,7 @@ function usageText(r, user, tz) {
   return '本月已用 ' + size + (user.expiresAt ? '，到期日 ' + dayOf(user.expiresAt - 1, tz) : '');
 }
 
-// 策略组：自动选择（延迟最低）、故障切换（按服务器顺序用第一个能连上的）、每台服务器各一个自动选择
+// 策略组：自动选择（延迟最低，不含应急服务器）、故障切换（按服务器顺序用第一个能连上的，应急服务器在最后）、每台服务器各一个自动选择
 function mihomoConfig(nodes) {
   const items = (list) => list.map((name) => '      - ' + JSON.stringify(name)).join('\n');
   const group = (name, type, list) =>
@@ -1088,6 +1095,7 @@ function mihomoConfig(nodes) {
       .concat(['    proxies:', items(list)])
       .join('\n');
   const all = nodes.map((n) => n.name);
+  const regular = nodes.filter((n) => !n.standby).map((n) => n.name);
   const servers = [...new Set(nodes.map((n) => n.server))];
   const perServer = servers.length > 1 ? servers.map((s) => [s + '_自动选择', nodes.filter((n) => n.server === s).map((n) => n.name)]) : [];
   return [
@@ -1095,7 +1103,7 @@ function mihomoConfig(nodes) {
     nodes.map((n) => n.mihomo).join('\n'),
     'proxy-groups:',
     group('节点选择', 'select', ['自动选择', '故障切换', ...perServer.map((g) => g[0]), ...all]),
-    group('自动选择', 'url-test', all),
+    group('自动选择', 'url-test', regular.length ? regular : all),
     group('故障切换', 'fallback', all),
     ...perServer.map((g) => group(g[0], 'url-test', g[1])),
     'rules:',
@@ -1192,7 +1200,7 @@ async function mutate(env, ctx, cfg, action, b) {
       if (cfg.servers.some((s) => s.name === name && s.id !== b.id)) return { error: '已经有同名的服务器' };
       if (action === 'server-add') {
         const id = randomHex(8);
-        cfg.servers.push({ id, name });
+        cfg.servers.push({ id, name, ...(b.standby === true && { standby: true }) });
         await saveConfig(env, cfg);
         await setServerUsers(env, id, b.users);
         return { ok: true, id };
@@ -1206,6 +1214,8 @@ async function mutate(env, ctx, cfg, action, b) {
         s.url = target;
       }
       s.name = name;
+      if (b.standby === true) s.standby = true;
+      else if (b.standby === false) delete s.standby;
       await saveConfig(env, cfg);
       if (Array.isArray(b.users) && (await setServerUsers(env, s.id, b.users))) ctx.waitUntil(wake(env, [s.id]));
       return { ok: true };
@@ -1220,13 +1230,13 @@ async function mutate(env, ctx, cfg, action, b) {
     case 'server-del': {
       const gone = cfg.servers.find((s) => s.id === b.id);
       if (!gone) return { error: '没有这台服务器' };
-      const agentRow = await (await db(env)).prepare('SELECT wake_url FROM agents WHERE server_id = ?').bind(b.id).first();
+      const agentRow = await (await db(env)).prepare('SELECT wake_url, address FROM agents WHERE server_id = ?').bind(b.id).first();
       cfg.servers = cfg.servers.filter((s) => s.id !== b.id);
       for (const sub of cfg.subs) if (sub.servers) sub.servers = sub.servers.filter((id) => id !== b.id);
       await saveConfig(env, cfg);
       await (await db(env)).prepare('DELETE FROM settings WHERE key = ?').bind('cache:' + b.id).run();
       await dropAgent(env, b.id);
-      ctx.waitUntil(notify(env, cfg, '🗑 ' + serverLabel(gone, agentRow && agentRow.wake_url) + ' 已从管理页面删除'));
+      ctx.waitUntil(notify(env, cfg, '🗑 ' + serverLabel(gone, agentHost(agentRow)) + ' 已从管理页面删除'));
       return { ok: true };
     }
     case 'server-refresh': {
@@ -1426,6 +1436,8 @@ const ADMIN_HTML = `<!DOCTYPE html>
   .state { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
   .state .arrow { margin-left: auto; }
 
+  .hint.under { margin: -6px 0 14px; }
+  .chip { display: inline-block; padding: 0 6px; border: 1px solid var(--line-strong); border-radius: 5px; font-size: 12px; line-height: 18px; color: var(--dim); white-space: nowrap; }
   .tag { display: inline-flex; align-items: center; gap: 6px; font-size: 13px; white-space: nowrap; color: var(--dim); }
   .tag::before { content: ""; width: 8px; height: 8px; border-radius: 50%; background: var(--line-strong); }
   .tag.ok { color: var(--ok); } .tag.ok::before { background: var(--ok); }
@@ -1580,6 +1592,7 @@ function el(tag, attrs, ...kids) {
   return e;
 }
 const btn = (label, onclick, cls) => el('button', { type: 'button', class: 'btn ' + (cls || ''), onclick }, label);
+const chip = (label) => el('span', { class: 'chip' }, label);
 const tag = (kind, label) => el('span', { class: 'tag ' + kind }, label);
 
 function toast(t) {
@@ -1793,7 +1806,7 @@ function item(id, name, note, what, state, quick, more) {
   return el('div', { class: 'item' },
     el('div', { class: 'line' },
       el('button', { type: 'button', class: 'open', id: 'row-' + id, 'aria-expanded': String(isOpen), onclick: toggle },
-        el('span', { class: 'who' }, el('b', {}, name), note ? el('span', {}, note) : null),
+        el('span', { class: 'who' }, el('b', {}, name), note && note.length ? (Array.isArray(note) ? note : el('span', {}, note)) : null),
         el('span', { class: 'what' }, what),
         el('span', { class: 'state' }, state, el('span', { class: 'arrow' }))),
       quick ? el('span', { class: 'quick' }, quick) : null),
@@ -2019,6 +2032,9 @@ function drawChart(svg, tip, list, days) {
 
 // ---------- 用户 ----------
 
+// 用户选的协议在这些服务器上都没有开启（例如无域名服务器只有 Reality）
+const noNodes = (u) => (u.protocols ? u.servers.filter((id) => S.agents[id] && S.agents[id].protocols.length && !S.agents[id].protocols.some((p) => u.protocols.includes(p))) : []);
+
 function viewUsers() {
   const joined = S.servers.some((s) => S.agents[s.id] && S.agents[s.id].joined);
   if (!joined) return [empty('先接入一台服务器', '接入后，在这里添加的用户会自动建到服务器上。', btn('去接入服务器', () => go('servers'), 'main'))];
@@ -2032,7 +2048,7 @@ function viewUsers() {
       () => [
         facts([
           ['服务器', u.servers.map((id) => { const [kind, t] = userOn(u, id); return tag(kind, serverName(id) + (t ? '（' + t + '）' : '')); })],
-          ['协议', protoText(u.protocols)],
+          ['协议', [protoText(u.protocols), noNodes(u).length ? el('div', { class: 'hint' }, '这些服务器没有开启所选的协议，订阅里没有它们的节点：' + noNodes(u).map(serverName).join('、')) : null]],
           ['到期日', u.expires || '不限期'],
           ['用量', usageTable(u)],
           ['最近使用', u.usage.usedAt ? ago(u.usage.usedAt) : '还没有使用过'],
@@ -2084,12 +2100,15 @@ function userDialog(u) {
 
 // ---------- 服务器 ----------
 
+const isNoDomain = (s) => Boolean(S.agents[s.id] && S.agents[s.id].noDomain);
+const serverChips = (s) => [isNoDomain(s) ? chip('无域名') : null, s.standby ? chip('应急') : null].filter(Boolean);
+
 // 可以从这里升级的服务器
 const canUpgrade = (s) => { const a = S.agents[s.id]; return Boolean(a && a.joined && a.outdated && a.canUpgrade && a.upgrade !== 'queued' && a.upgrade !== 'sent'); };
 
 function versionInfo(a) {
   if (!a.version) return '未知';
-  const note = a.upgrade === 'sent' ? tag('warn', '正在升级到 ' + S.latest)
+  const note = a.upgrade === 'sent' ? tag('warn', a.noDomain ? '下次同步时升级到 ' + S.latest + '，最多约 10 分钟' : '正在升级到 ' + S.latest)
     : a.upgrade === 'queued' ? tag('warn', '等待升级')
     : a.upgrade === 'failed' ? el('div', { class: 'err' }, '升级失败：' + a.upgradeError)
     : a.upgrade === 'stopped' ? el('div', { class: 'hint' }, '前一台升级失败，没有升级这台')
@@ -2109,7 +2128,7 @@ function viewServers() {
   if (S.servers.length === 0) return [empty('还没有服务器', '添加后在服务器上运行一条命令接入。', add)];
   const allJoined = S.servers.every((s) => S.agents[s.id] && S.agents[s.id].joined);
   return [
-    head('节点按这个顺序排列，mihomo 的「故障切换」优先使用前面的服务器。', btn('全部刷新', () => { toast('正在刷新…'); act('server-refresh', {}, '已刷新').then((r) => r && watch(2)); }),
+    head('节点按这个顺序排列，mihomo 的「故障切换」优先使用前面的服务器。' + (S.servers.some((s) => s.standby) ? '应急服务器始终排在最后。' : ''), btn('全部刷新', () => { toast('正在刷新…'); act('server-refresh', {}, '已刷新').then((r) => r && watch(2)); }),
       S.servers.some(canUpgrade) ? btn('全部升级', () => upgradeDialog(null)) : null, add),
     el('div', { class: 'list' }, S.servers.map((s, i) => {
       const st = S.status[s.id];
@@ -2118,9 +2137,10 @@ function viewServers() {
       const joined = a && a.joined;
       const host = (a && a.host) || (s.url ? new URL(s.url).host : '');
       const sync = a && a.left ? [tag('warn', '已退出'), ago(a.left) + '在服务器上退出。原有用户留在服务器上，改动不再生效。可以重新接入，或删除这台服务器'] : !joined ? '未接入' : [a.stale ? tag('bad', '同步中断') : tag(a.pending ? 'warn' : 'ok', a.pending ? '等待同步' : '已同步'), a.reported.length + ' 个用户，' + ago(a.lastSeen) + '联系过',
+        a.noDomain && !a.stale ? el('div', { class: 'hint' }, '无域名服务器每 10 分钟同步一次，' + (a.pending ? '改动最多约 10 分钟后生效' : '不能立即刷新')) : null,
         a.stale ? el('div', { class: 'err' }, '请在服务器上运行 ezx doctor 查看原因') : null,
         a.conflicts.length ? el('div', { class: 'err' }, '服务器上已有同名用户，没有添加：' + a.conflicts.join('、')) : null];
-      return item(s.id, s.name, '', [host, ...(joined ? [a.reported.length + ' 个用户', a.version && a.version + (a.outdated ? '（可升级）' : '')] : [a && a.left ? '已退出' : '未接入'])].filter(Boolean).join(' · '), tag(...serverState(s)),
+      return item(s.id, s.name, serverChips(s), [host, ...(joined ? [a.reported.length + ' 个用户', a.version && a.version + (a.outdated ? '（可升级）' : '')] : [a && a.left ? '已退出' : '未接入'])].filter(Boolean).join(' · '), tag(...serverState(s)),
         // 有服务器没接入时，其他行也留出按钮的位置，保持对齐
         !allJoined ? (joined ? ' ' : btn('接入', () => joinDialog(s))) : null,
         () => [
@@ -2128,13 +2148,14 @@ function viewServers() {
             mon ? ['问题', el('span', { class: 'err' }, mon.reason + '（' + ago(mon.since) + '开始）')] : null,
             ['用户同步', sync],
             joined && a.protocols.length ? ['协议', protoText(a.protocols)] : null,
+            s.standby ? ['应急', '不参与 mihomo 的「自动选择」，在「故障切换」中最后使用'] : null,
             joined ? ['easyxray', versionInfo(a)] : null,
             st ? ['共用节点', [st.ok ? null : el('div', { class: 'err' }, '拉取失败：' + st.error), st.nodes + ' 个，' + ago(st.fetchedAt) + '更新']] : null,
           ]),
           el('div', { class: 'btns' },
             canUpgrade(s) ? btn('升级', () => upgradeDialog(s), 'main') : null,
             btn('修改', () => serverDialog(s)),
-            joined || st ? btn('刷新', () => act('server-refresh', { id: s.id }, '已刷新').then((r) => r && joined && watch(2))) : null,
+            (joined && !a.noDomain) || st ? btn('刷新', () => act('server-refresh', { id: s.id }, '已刷新').then((r) => r && joined && watch(2))) : null,
             i > 0 ? btn('上移', () => act('server-up', { id: s.id }, '已上移')) : null,
             btn(joined ? '重新接入' : '接入', () => (joined
               ? ask('重新接入「' + s.name + '」？', '会生成新密钥，旧密钥立即失效，需要在服务器上重新运行命令。已有用户不受影响。', '生成新密钥', () => { setTimeout(() => joinDialog(s)); return Promise.resolve(); })
@@ -2166,12 +2187,15 @@ function serverDialog(s) {
   const name = el('input', { type: 'text', placeholder: '日本', value: s ? s.name : '', autocomplete: 'off' });
   // 早期版本添加的服务器，还有共用订阅时可以修改共用节点的地址
   const url = s && s.url && S.subs.length ? el('input', { type: 'url', value: s.url, autocomplete: 'off' }) : null;
+  const standby = el('input', { type: 'checkbox', checked: Boolean(s && s.standby) });
   dialog(s ? '修改服务器' : '添加服务器', [
     field('名称', name, '显示在节点名里，例如「日本_Hysteria2」'),
+    el('label', { class: 'switch' }, standby, '作为应急服务器'),
+    el('div', { class: 'hint under' }, '节点名带「应急」，排在订阅最后。不参与 mihomo 的「自动选择」，在「故障切换」中最后使用'),
     url ? field('共用节点的 JSON 订阅地址', url, '用于共用订阅') : null,
     pickUsers(s),
   ], s ? '保存' : '添加', async (form) => {
-    const r = await call(s ? 'server-update' : 'server-add', { id: s ? s.id : undefined, name: name.value, url: url ? url.value.trim() : undefined, users: picked(form, 'u') });
+    const r = await call(s ? 'server-update' : 'server-add', { id: s ? s.id : undefined, name: name.value, url: url ? url.value.trim() : undefined, standby: standby.checked, users: picked(form, 'u') });
     if (url) await call('server-refresh', { id: s.id });
     await then(Promise.resolve(), s ? '已保存' : '已添加', Boolean(s));
     if (!s) setTimeout(() => joinDialog(S.servers.find((x) => x.id === r.id)));
@@ -2187,7 +2211,11 @@ async function joinDialog(s) {
     const mode = (value, text) => el('label', {}, el('input', { type: 'radio', name: 'mode', value, checked: (value === 'join') === had, onchange: show }), text);
     const host = el('input', { type: 'text', placeholder: 'box.example.com', autocapitalize: 'off', autocomplete: 'off', spellcheck: 'false', oninput: show });
     const full = el('input', { type: 'checkbox', onchange: show });
-    const fresh = el('div', {}, field('服务器的域名', host, '先把这个域名解析到服务器的 IP'), el('label', { class: 'switch' }, full, '安装全部 5 个协议（默认只安装 Reality-Vision 和 Hysteria2）'));
+    const bare = el('input', { type: 'checkbox', checked: Boolean(a && a.noDomain), onchange: show });
+    const hostField = field('服务器的域名', host, '先把这个域名解析到服务器的 IP');
+    const fullText = el('span');
+    const fresh = el('div', {}, hostField, el('label', { class: 'switch' }, bare, '无域名安装'),
+      el('div', { class: 'hint under' }, '节点直接连接服务器的 IP，域名不可用时仍能使用。只有 Reality 协议，每 10 分钟同步一次'), el('label', { class: 'switch' }, full, fullText));
     const code = el('code', { class: 'cmd' });
     const copyBtn = btn('复制命令', () => copy(code.textContent), 'main');
     const box = el('div', {}, el('fieldset', {}, el('legend', {}, '服务器'), el('div', { class: 'checks' }, mode('install', '还没有安装 easyxray'), mode('join', '已经安装 easyxray'))), fresh,
@@ -2197,9 +2225,11 @@ async function joinDialog(s) {
       const name = host.value.trim().toLowerCase();
       const ok = /^([a-z0-9]([a-z0-9-]*[a-z0-9])?\\.)+[a-z]{2,}$/.test(name);
       fresh.hidden = !install;
-      copyBtn.disabled = install && !ok;
+      hostField.hidden = bare.checked;
+      fullText.textContent = bare.checked ? '同时安装 Reality-XHTTP（默认只安装 Reality-Vision）' : '安装全部 5 个协议（默认只安装 Reality-Vision 和 Hysteria2）';
+      copyBtn.disabled = install && !ok && !bare.checked;
       code.textContent = !install ? 'ezx worker join ' + link
-        : ok ? 'wget -N https://raw.githubusercontent.com/driftray/easyxray/main/install.sh && bash install.sh --domain ' + name + (full.checked ? ' --full' : '') + ' --worker ' + link
+        : ok || bare.checked ? 'wget -N https://raw.githubusercontent.com/driftray/easyxray/main/install.sh && bash install.sh ' + (bare.checked ? '--no-domain' : '--domain ' + name) + (full.checked ? ' --full' : '') + ' --worker ' + link
         : '填写域名后显示命令';
     }
     show();

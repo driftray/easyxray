@@ -12,7 +12,7 @@ Worker 只提供订阅和管理页面，不经过上网流量。
 
 ## 准备
 
-- easyxray 1.0.0 或更新版本，服务器用域名安装
+- easyxray 1.0.0 或更新版本；无域名安装的服务器需要 1.1.4 或更新版本
 - 一个托管在 Cloudflare 上的域名，用一个子域名给 Worker，例如 `sub.example.com`。`workers.dev` 默认域名在国内无法访问
 
 ## 部署
@@ -36,6 +36,9 @@ Worker 只提供订阅和管理页面，不经过上网流量。
 # 还没有安装 easyxray：填写服务器的域名后显示，安装并接入（需要 easyxray 1.1.0 或更新版本）
 wget -N https://raw.githubusercontent.com/driftray/easyxray/main/install.sh && bash install.sh --domain box.example.com --worker https://sub.example.com 密钥
 
+# 无域名安装：勾选「无域名安装」后显示（需要 easyxray 1.1.4 或更新版本）
+wget -N https://raw.githubusercontent.com/driftray/easyxray/main/install.sh && bash install.sh --no-domain --worker https://sub.example.com 密钥
+
 # 已经安装 easyxray
 ezx worker join https://sub.example.com 密钥
 ```
@@ -43,7 +46,7 @@ ezx worker join https://sub.example.com 密钥
 2. **添加用户**：在「管理 → 用户」中填用户名（英文），选择服务器和协议。选「全部服务器」时，以后添加的服务器也自动加上。服务器上的用户是 `用户名@xray.fake`，通常在十几秒内创建完成。
 3. **复制订阅**：把用户的订阅地址导入客户端。
 
-服务器的先后顺序就是订阅里节点的顺序，也是 mihomo「故障切换」的优先顺序，用「上移」调整。
+服务器的先后顺序就是订阅里节点的顺序，也是 mihomo「故障切换」的优先顺序，用「上移」调整。应急服务器始终排在最后。
 
 ### 看板
 
@@ -82,6 +85,22 @@ ezx worker join https://sub.example.com 密钥
 - **同步中断**：超过 30 分钟没有同步时，页面显示「同步中断」并发送 Telegram 通知。节点可能仍然可用，但用户的改动不会生效，在服务器上运行 `ezx doctor` 查看原因。
 - **退出**：在服务器上运行 `ezx worker leave`，管理页面显示「已退出」并发送 Telegram 通知（需要 easyxray 1.1.1 或更新版本）。Worker 添加的用户会保留，节点继续可用；重新接入同一个 Worker 时自动恢复管理，凭据不变。在管理页面删除服务器不会删除服务器上的用户。
 
+#### 无域名服务器
+
+无域名安装的服务器接入后自动显示「无域名」标签和 IP。与域名安装的区别：
+
+- 只有 Reality-Vision 和 Reality-XHTTP。用户限定的协议不包含它们时，订阅里没有这台服务器的节点，用户详情中会提示。
+- Worker 不能通知它同步，添加、停用用户和升级等操作最多约 10 分钟后生效。需要立即生效时，在服务器上运行 `ezx worker sync`。
+- 掉线检查只检查节点的端口。
+
+#### 应急服务器
+
+添加或修改服务器时勾选「作为应急服务器」，平时不使用，其他服务器都不可用时再用。域名安装和无域名安装的服务器都可以设置：
+
+- 节点名称为「服务器名_应急_协议」，排在订阅最后。
+- 不参与 mihomo 的「自动选择」，在「故障切换」中最后使用，也可以手动选择。
+- 用户需要提前更新订阅，客户端里才有应急节点。
+
 ## 升级 easyxray
 
 「管理 → 服务器」中显示每台的 easyxray 版本，有新版本时可以点「升级」或「全部升级」。
@@ -119,7 +138,7 @@ ezx worker upgrade off     # 重新允许：ezx worker upgrade on
 3. 在 Telegram 中打开你的机器人，给它发一条消息。
 4. 打开「管理 → 设置」，点「查找 Chat ID」，选择自己，勾选「开启通知」并保存，再点「发送测试通知」确认能收到。
 
-掉线检查每 5 分钟一次，检查每台服务器的网站和各个 TCP 节点的端口，连续两次失败才通知。限制：
+掉线检查每 5 分钟一次，检查每台服务器的网站（无域名服务器没有）和各个 TCP 节点的端口，连续两次失败才通知。限制：
 
 - Worker 不支持 UDP，不检查 Hysteria2
 - 检查从 Cloudflare 的网络发出，不能发现服务器在国内被墙

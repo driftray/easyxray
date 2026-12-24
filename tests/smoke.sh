@@ -478,7 +478,6 @@ if command -v node >/dev/null 2>&1 && node -e 'require("node:sqlite")' 2>/dev/nu
     wipe
     nkey() { adm agent-key "{\"id\":\"${sid}\"}" | jq -r .key; }
     check "安装时密钥不对则停止，不留下已安装的状态" bash -c "! bash ${HERE}/easyxray install --domain test.example.com --worker ${W} $(printf '%064d' 0) && ! jq -e '.system.installed == true' ${S}"
-    check "无域名安装不能接入 Worker" bash -c "! bash ${HERE}/easyxray install --no-domain --target www.example.com --address 192.0.2.10 --worker ${W} $(printf '%064d' 0)"
     check "--worker 缺少密钥时拒绝" bash -c "! bash ${HERE}/easyxray install --domain test.example.com --worker ${W} && ! bash ${HERE}/easyxray install --domain test.example.com --worker"
     check "安装并接入：只有 Worker 的用户" bash -c "bash ${HERE}/easyxray install --domain test.example.com --worker ${W} $(nkey) >${R}/inst.log 2>&1 && jq -e '[.users[].email] == [\"alice@xray.fake\"] and .users[0].managed and .system.installed' ${S}"
     check "安装并接入后 Worker 显示已同步，配置有效" bash -c "$(declare -f wstate); W=${W}; wstate '.agents[\"${sid}\"] | .joined and (.pending | not)' && jq -e 'all(.inbounds[]; .settings | (.clients // .users) | length == 1)' ${C}"
@@ -495,6 +494,20 @@ if command -v node >/dev/null 2>&1 && node -e 'require("node:sqlite")' 2>/dev/nu
     check "名单为空时安装并接入，也用临时用户占位" bash -c "$(declare -f adm wstate); W=${W}; adm user-del \"{\\\"id\\\":\\\"\$(wstate -r '.users[0].id')\\\"}\" >/dev/null; bash ${HERE}/easyxray install --domain test.example.com --worker ${W} $(nkey) >/dev/null 2>&1 && jq -e '(.users | length) == 1 and .users[0].placeholder' ${S}"
     x worker leave >/dev/null 2>&1
     check "退出后临时用户变成普通的本机用户" jq -e '.users[0].placeholder == null' "${S}"
+    wipe
+    adm user-add '{"name":"nina","all":true}' >/dev/null
+    check "无域名安装并接入：只有 Worker 的用户" bash -c "bash ${HERE}/easyxray install --no-domain --target www.example.com --address 192.0.2.10 --worker ${W} $(nkey) >${R}/inst.log 2>&1 && jq -e '.noDomain and [.users[].email] == [\"nina@xray.fake\"] and .users[0].managed and .system.installed' ${S}"
+    check "无域名接入时提示同步间隔，不生成 Nginx 配置和唤醒目录" bash -c "grep -q '每 10 分钟同步一次' ${R}/inst.log && [[ ! -e ${R}/etc/nginx/conf.d/easyxray.conf && ! -e ${R}/etc/easyxray/wake ]]"
+    check "Worker 识别为无域名服务器，显示 IP" wstate ".agents[\"${sid}\"] | .joined and .noDomain and .host == \"192.0.2.10\" and (.pending | not)"
+    check "Worker 的订阅里节点直接连 IP" bash -c "curl -s ${W}/s/$(wstate -r '.users[] | select(.name == "nina").token') | base64 -d | grep -q '@192.0.2.10:443?.*sni=www.example.com'"
+    check "无域名接入后配置有效" xray_ok
+    adm user-add '{"name":"omar","all":true}' >/dev/null
+    x worker sync >/dev/null 2>&1
+    check "无域名服务器同步新用户" test "$(managed)" == '["nina@xray.fake","omar@xray.fake"]'
+    x worker leave >"${R}/leave.log" 2>&1
+    check "无域名服务器可以退出并通知 Worker" bash -c "$(declare -f wstate); W=${W}; grep -q '已通知管理页面' ${R}/leave.log && wstate '.agents[\"${sid}\"].left > 0'"
+    x worker join "${W}" "$(nkey)" >/dev/null 2>&1
+    check "已安装的无域名服务器可以接入" bash -c "$(declare -f wstate); W=${W}; wstate '.agents[\"${sid}\"] | .joined and .noDomain'"
     wipe
     x install --domain test.example.com --full >/dev/null 2>&1
     kill "${worker_pid}"

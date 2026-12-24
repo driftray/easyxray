@@ -47,7 +47,7 @@ easyxray 用 Bash 编写，支持 Reality、Hysteria2、XHTTP 等 5 种协议，
 ## 安装前准备
 
 - 一台 VPS：Debian 12+ 或 Ubuntu 22.04+，x86_64 或 arm64，有独立公网 IPv4，暂不支持 NAT 和纯 IPv6。
-- 一个解析到这台 VPS 的域名；没有域名时可以用[无域名安装](docs/guide.md#无域名安装)，但不推荐。
+- 一个解析到这台 VPS 的域名；没有域名时可以用[无域名安装](docs/guide.md#无域名安装)，但不推荐作为日常使用。
 - 在云服务商的安全组放行 TCP 80、443 和 UDP 16384-16402；完全安装还需要 TCP 8000-8100。
 
 ## 快速开始

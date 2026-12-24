@@ -21,8 +21,8 @@ easyxray ${EZ_VERSION}：简单、安全的 Xray 管理工具
                                   --hy2-port 指定 Hysteria2 端口（默认 16384-16402 内随机），--hy2-hop 同时打开端口跳跃
                                   --hy2-bandwidth 设置服务端带宽（Mbps，丢包率高的线路用），test 表示现场测速
           [--worker 地址 密钥]    安装后接入 Worker，不创建本机用户
-  install --no-domain [--target 伪装域名] [--full] [--address IP] [--email 邮箱]
-                                  无域名安装（不推荐，只在没有域名时使用）：只有 Reality，没有订阅地址
+  install --no-domain [--target 伪装域名] [--full] [--address IP] [--email 邮箱 | --worker 地址 密钥]
+                                  无域名安装（没有域名或作为应急通道时使用）：只有 Reality，本机不提供订阅地址
   install --restore 备份文件      在新服务器上从备份恢复，沿用原来的用户、密钥和端口
   protocol list | enable 名称 [--port 端口] | disable 名称
   protocol set hysteria2 port 端口               修改 Hysteria2 端口
@@ -117,7 +117,6 @@ cmd_install() {
     done
     require_root
     if [[ -n "${worker}" ]]; then
-        [[ -z "${nodomain}" ]] || die "无域名模式不能接入 Worker"
         [[ -z "${email}" ]] || die "--email 和 --worker 只能选一个：接入 Worker 后用户在管理页面添加"
     fi
     if state_exists && [[ "$(state_get '.system.installed')" == "true" ]]; then
@@ -138,7 +137,6 @@ cmd_install() {
     if state_exists && no_domain; then
         [[ -z "${domain}" ]] || die "已有的配置是无域名模式；要改用域名，请先运行 easyxray uninstall --purge 删除原来的配置"
         nodomain=1
-        [[ -z "${worker}" ]] || die "无域名模式不能接入 Worker"
         [[ -z "${target}" ]] && target=$(state_get .realityTarget)
         [[ -z "${address}" ]] && address=$(state_get .address)
     fi
@@ -262,7 +260,7 @@ cmd_install() {
         email=$(jq -r '.users[0].email' "${EZ_STATE}")
     fi
     cmd_sub "${email}"
-    no_domain || worker_joined || info "可以用 Cloudflare Worker 搭一个网页来管理用户和用量，一台或多台服务器都可以：菜单「2 用户管理 → 3 接入 Worker」"
+    worker_joined || info "可以用 Cloudflare Worker 搭一个网页来管理用户和用量，一台或多台服务器都可以：菜单「2 用户管理 → 3 接入 Worker」"
 }
 
 # 安装时设置 Hysteria2 带宽：$1=「上行,下行」或 test。测速失败不影响安装
@@ -1077,7 +1075,7 @@ menu_users() {
         ui_menu 3 "立即同步" 4 "退出 Worker"
         ui_menu 5 "$(worker_upgrade_allowed && printf '关闭' || printf '允许')从管理页面升级" "" ""
         ui_row "${C_DIM}在这里添加的用户只在这台服务器上，多台服务器共用的用户在 Worker 的管理页面添加${C_RESET}"
-    elif ! no_domain; then
+    else
         ui_menu 3 "接入 Worker，在网页上管理用户和用量" "" ""
     fi
     ui_menu 0 "返回" "" ""
@@ -1092,8 +1090,6 @@ menu_users() {
     3)
         if worker_joined; then
             (cmd_worker sync)
-        elif no_domain; then
-            return 0
         else
             menu_worker_join || return 0
         fi
