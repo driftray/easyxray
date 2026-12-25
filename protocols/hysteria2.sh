@@ -4,8 +4,8 @@
 #   port  监听端口
 #   obfs  Salamander 混淆：数据包没有 QUIC 特征，可以绕过针对 QUIC 的限速，但也不再像 HTTP/3，且更耗 CPU。默认关闭
 #   hop   端口跳跃：服务端用 nftables 把一段 UDP 端口转发到监听端口，客户端每隔一段时间换一个端口连接
-#   bandwidth  服务器的上下行带宽（Mbps）。默认不设置，用 BBR。丢包率高的线路可以设置：服务端和客户端都填了才会启用 Brutal，
-#              按两边的较小值固定速率发送；只填一端时 Xray 仍然用 BBR
+#   bandwidth  服务器的上下行带宽（Mbps），可选，默认不设置。Xray v26.12.22 起和官方 Hysteria 一致：客户端填了带宽就启用 Brutal，
+#              服务端的带宽只是上限；客户端不填时用 BBR。更早的版本要两端都填才会启用 Brutal（见 hysteria2_bandwidth_optional）
 # 没有通过认证的 HTTP/3 请求（例如主动探测）返回和 Nginx 一样的伪装站，不是所有路径都 404
 
 hysteria2_title() { printf 'Hysteria2'; }
@@ -39,6 +39,12 @@ hysteria2_obfs_on() {
 hysteria2_hop_ports() { proto_get hysteria2 .hopPorts; }
 # 服务端带宽，输出「上行 下行」（Mbps）；没有设置时为空
 hysteria2_bandwidth() { jq -r '.protocols.hysteria2.bandwidth // empty | "\(.up) \(.down)"' "${EZ_STATE}"; }
+# 当前的 Xray 是否只要客户端填写带宽就启用 Brutal
+hysteria2_bandwidth_optional() {
+    local v
+    v=$(xray_installed_version)
+    [[ -z "${v}" ]] || ! version_newer 26.12.22 "${v#v}"
+}
 
 hysteria2_inbound() {
     local mask

@@ -204,6 +204,9 @@ check "应用时出错：状态恢复且不留备份文件" bash -c "source ${R}
 check "应用时 SSH 断开不中断" bash -c "source ${R}/apply-test.sh; ez_apply() { kill -HUP \$\$; return 0; }; apply_change state_update '.applyTest = 1' && jq -e '.applyTest == 1' ${S} >/dev/null && ! ls ${S}.bak.* 2>/dev/null"
 cp "${R}/state.before" "${S}"
 check "清除带宽后状态里没有带宽" jq -e '.protocols.hysteria2 | has("bandwidth") | not' "${S}"
+for v in "26.12.22 0" "27.1.5 0" "26.11.9 1"; do
+    check "Xray ${v% *} 的带宽提示" bash -c "source ${R}/apply-test.sh; xray_installed_version() { echo v${v% *}; }; hysteria2_bandwidth_optional; [[ \$? == ${v#* } ]]"
+done
 check "清除带宽后没有 finalmask" hy '.streamSettings | has("finalmask") | not'
 x protocol set hysteria2 port 16400 >/dev/null 2>&1
 check "修改 Hysteria2 端口" hy '.port == 16400'

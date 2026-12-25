@@ -168,7 +168,7 @@ curl -fsSL https://raw.githubusercontent.com/driftray/easyxray/main/install.sh |
 | `--worker 地址 密钥` | 安装后接入 Worker，不创建本机用户。完整的命令在 Worker 管理页面添加服务器时显示。已经安装时只接入。不能和 `--email` 同时使用 |
 | `--hy2-port 端口` | Hysteria2 的端口，不填时在 `16384-16402` 内随机选择 |
 | `--hy2-hop 起-止` | 打开 Hysteria2 端口跳跃，例如 `16384-16402` |
-| `--hy2-bandwidth 上行,下行` | Hysteria2 服务端带宽（Mbps），丢包率高的线路使用；写 `test` 时现场测速 |
+| `--hy2-bandwidth 上行,下行` | Hysteria2 服务端带宽上限（Mbps），可选；写 `test` 时现场测速 |
 | `--version 版本` | 安装指定版本，例如 `--version v1.1.3`，不填时安装最新版本 |
 | `--restore 备份文件` | 从备份恢复，见[从备份恢复](#从备份恢复) |
 | `--no-domain` | 无域名安装，见[无域名安装](#无域名安装) |
@@ -264,7 +264,11 @@ mihomo 订阅里的 `easyxray` 策略组可以选：
 
 ### Hysteria2 带宽
 
-Hysteria2 默认使用 BBR，不用填写带宽。丢包率高的线路需要服务端和客户端都设置上下行带宽才会启用 Brutal，只填一端不生效：服务端在安装时选择，或用 `ezx protocol set hysteria2 bandwidth` 设置，可以填 VPS 官方标称带宽或现场测速；客户端按自己宽带的实际速度填写，下行建议填实测下载速度的 80%~90%。代理网站的 HTTP/3 时 Brutal 效果有限，所以新安装默认打开 QUIC 屏蔽（对所有协议生效），从旧版本升级的可以手动打开。修改 Hysteria2 的端口、混淆或端口跳跃后，在客户端中更新订阅。
+Hysteria2 默认使用 BBR，不用填写带宽。丢包率高的线路可以在客户端填写上下行带宽来启用 Brutal：按自己宽带的实际速度填写，下行建议填实测下载速度的 80%~90%。
+
+服务端带宽是可选设置，作为 Brutal 的速度上限，默认不设置。用 `ezx protocol set hysteria2 bandwidth` 设置，可以填 VPS 官方标称带宽或现场测速。Xray 低于 v26.12.22 时，服务端和客户端都设置带宽才会启用 Brutal，用 `ezx xray use` 更新。
+
+代理网站的 HTTP/3 时 Brutal 效果有限，所以新安装默认打开 QUIC 屏蔽（对所有协议生效），从旧版本升级的可以手动打开。修改 Hysteria2 的端口、混淆或端口跳跃后，在客户端中更新订阅。
 
 ## 菜单使用说明
 
@@ -356,7 +360,7 @@ Hysteria2 默认使用 BBR，不用填写带宽。丢包率高的线路需要服
 ├────────────────────────────────────────────────────────
 │ 混淆       关
 │ 端口跳跃   关
-│ 带宽       未设置（BBR）
+│ 带宽       未设置
 ├────────────────────────────────────────────────────────
 │ 1  打开混淆            2  打开端口跳跃
 │ 3  修改端口            4  设置带宽
@@ -480,7 +484,7 @@ ezx protocol disable xhttp-tls
 ezx protocol set hysteria2 port 16390  # 修改 Hysteria2 端口
 ezx protocol set hysteria2 obfs on     # Hysteria2 混淆（off 为关闭）
 ezx protocol set hysteria2 hop on      # 端口跳跃，默认 16384-16402，也可以写范围（off 为关闭）
-ezx protocol set hysteria2 bandwidth 1000 1000  # 服务端上行、下行带宽（Mbps），test 为现场测速，off 为清除
+ezx protocol set hysteria2 bandwidth 1000 1000  # 服务端上行、下行带宽上限（Mbps，可选），test 为现场测速，off 为清除
 ezx target probe [域名]                # 无域名安装：探测伪装域名
 ezx target set www.example.com         # 无域名安装：更换伪装域名
 
@@ -584,7 +588,7 @@ ezx uninstall --purge                 # 完全卸载
 
 **速度慢**
 
-运行 `sudo ezx doctor` 确认 BBR 已开启、网卡队列是 fq。线路丢包较多时，可以尝试 Hysteria2，并在服务端和客户端都设置带宽。
+运行 `sudo ezx doctor` 确认 BBR 已开启、网卡队列是 fq。线路丢包较多时，可以尝试 Hysteria2，并在客户端设置带宽。
 
 ## 更新
 

@@ -19,7 +19,7 @@ easyxray ${EZ_VERSION}：简单、安全的 Xray 管理工具
           [--hy2-port 端口] [--hy2-hop 范围] [--hy2-bandwidth 上行,下行|test]
                                   首次安装。默认推荐安装（Reality-Vision + Hysteria2），--full 安装全部 5 个协议
                                   --hy2-port 指定 Hysteria2 端口（默认 16384-16402 内随机），--hy2-hop 同时打开端口跳跃
-                                  --hy2-bandwidth 设置服务端带宽（Mbps，丢包率高的线路用），test 表示现场测速
+                                  --hy2-bandwidth 设置服务端带宽上限（Mbps，可选），test 表示现场测速
           [--worker 地址 密钥]    安装后接入 Worker，不创建本机用户
   install --no-domain [--target 伪装域名] [--full] [--address IP] [--email 邮箱 | --worker 地址 密钥]
                                   无域名安装（没有域名或作为应急通道时使用）：只有 Reality，本机不提供订阅地址
@@ -29,7 +29,7 @@ easyxray ${EZ_VERSION}：简单、安全的 Xray 管理工具
   protocol set hysteria2 obfs on|off            Hysteria2 混淆（默认关闭）
   protocol set hysteria2 hop on [范围] | off     Hysteria2 端口跳跃（默认范围 16384-16402）
   protocol set hysteria2 bandwidth 上行 下行 | test | off
-                                  Hysteria2 服务端带宽（Mbps）：手动填写 / 现场测速 / 清除
+                                  Hysteria2 服务端带宽上限（Mbps，可选）：手动填写 / 现场测速 / 清除
   target probe [域名...] | set 域名 | show       无域名模式的伪装域名：探测可用性和延迟 / 更换 / 查看
   user list | add [邮箱] | del 邮箱  不填邮箱时生成 随机前缀@xray.fake
   worker join 地址 密钥 | leave | status | sync | upgrade on|off
@@ -375,7 +375,7 @@ cmd_hysteria2_set() {
         warn "请在云服务商的安全组里放行 UDP $(hysteria2_hop_ports)"
         ;;
     "hop off") apply_change hysteria2_set_hop off && ok "已关闭 Hysteria2 端口跳跃。${hint}" ;;
-    "bandwidth off") apply_change hysteria2_set_bandwidth off && ok "已清除 Hysteria2 服务端带宽，改用 BBR" ;;
+    "bandwidth off") apply_change hysteria2_set_bandwidth off && ok "已清除 Hysteria2 服务端带宽" ;;
     "bandwidth test")
         local result
         info "到就近的 Speedtest 节点测速，大约需要 20 秒..."
@@ -398,7 +398,11 @@ hy2_apply_bandwidth() {
         die "带宽不正确：$1 $2（上行 下行，单位 Mbps，1-100000，例如 1000 1000）"
     apply_change hysteria2_set_bandwidth "$1" "$2" || return 1
     ok "Hysteria2 服务端带宽：上行 $1 Mbps，下行 $2 Mbps"
-    warn "还需要在客户端填写自己宽带的上行/下行带宽：两端都设置才会启用 Brutal，只设一端仍然是 BBR"
+    if hysteria2_bandwidth_optional; then
+        info "这是 Brutal 的速度上限。在客户端填写自己宽带的上行/下行带宽后启用 Brutal，不填用 BBR"
+    else
+        warn "还需要在客户端填写自己宽带的上行/下行带宽：两端都设置才会启用 Brutal，只设一端仍然是 BBR"
+    fi
     hy2_quic_hint
 }
 
@@ -483,7 +487,10 @@ cmd_sub() {
     printf '\n'
     warn "Shadowrocket：请在 设置 → TCP 中选择支持 X25519MLKEM768 的较新 TLS 指纹，例如 chrome140、safari26_3"
     if protocol_enabled hysteria2; then
-        if [[ -n "$(hysteria2_bandwidth)" ]]; then
+        if hysteria2_bandwidth_optional; then
+            info "Hysteria2：默认用 BBR，客户端不用填带宽；丢包率高的线路可以在客户端填写自己宽带的上行/下行带宽（不要高于实际速度），填写后启用 Brutal"
+            hy2_quic_hint
+        elif [[ -n "$(hysteria2_bandwidth)" ]]; then
             warn "Hysteria2：服务端已设置带宽，请在客户端填写自己宽带的上行/下行带宽（不要高于实际速度），两端都设置才会启用 Brutal"
             hy2_quic_hint
         else
@@ -863,11 +870,10 @@ menu_install() {
                 domain=$(ui_ask "域名（已解析到本机，例如 box.example.com）：")
             fi
             email=$(ui_ask "第一个用户的邮箱（直接回车自动生成）：")
-            pick_hy2_bandwidth
             if [[ "${choice}" == "2" ]]; then
-                (cmd_install --domain "${domain}" --full ${email:+--email "${email}"} ${EZ_PICKED_BW:+--hy2-bandwidth "${EZ_PICKED_BW}"})
+                (cmd_install --domain "${domain}" --full ${email:+--email "${email}"})
             else
-                (cmd_install --domain "${domain}" ${email:+--email "${email}"} ${EZ_PICKED_BW:+--hy2-bandwidth "${EZ_PICKED_BW}"})
+                (cmd_install --domain "${domain}" ${email:+--email "${email}"})
             fi
         fi
         ui_pause
@@ -912,26 +918,30 @@ ask_mbps() {
     done
 }
 
-# 询问 Hysteria2 服务端带宽，结果放在 EZ_PICKED_BW：「上行,下行」、off（$1=manage 时可以清除）或空（不改）
+# 询问 Hysteria2 服务端带宽，结果放在 EZ_PICKED_BW：「上行,下行」、off（清除）或空（不改）
 pick_hy2_bandwidth() {
-    local first=跳过 up down result=''
-    [[ "${1:-}" == manage ]] && first="清除带宽设置"
+    local up down result=''
     EZ_PICKED_BW=''
     printf '\n'
     ui_top
     ui_title "Hysteria2 带宽"
     ui_rule
-    ui_row "丢包率低的线路不用设置，默认用 BBR"
-    ui_row "丢包率高的线路：服务端和客户端都要填上下行带宽，才会启用 Brutal"
-    ui_row "${C_DIM}只填一端不生效；客户端的带宽在客户端里按自己宽带的实际速度填写${C_RESET}"
+    if hysteria2_bandwidth_optional; then
+        ui_row "可以不设置。在客户端填写自己宽带的上下行带宽就会启用 Brutal，不填用 BBR"
+        ui_row "${C_DIM}这里设置的是 Brutal 的速度上限，客户端填得更高时按这里的数值发送${C_RESET}"
+    else
+        ui_row "丢包率低的线路不用设置，默认用 BBR"
+        ui_row "丢包率高的线路：服务端和客户端都要填上下行带宽，才会启用 Brutal"
+        ui_row "${C_DIM}Xray v26.12.22 起只需要客户端填写，更新：ezx xray use${C_RESET}"
+    fi
     ui_row "${C_DIM}启用 Brutal 时不要关闭 QUIC 屏蔽，代理 HTTP/3 时 Brutal 效果有限${C_RESET}"
     ui_rule
-    ui_menu 1 "${first}" 2 "填写官方标称带宽"
+    ui_menu 1 "清除带宽设置" 2 "填写官方标称带宽"
     ui_menu 3 "现场测速（消耗一些流量）" "" ""
     ui_bottom
     case "$(ui_ask "请选择（直接回车跳过）：")" in
     1)
-        [[ "${1:-}" == manage ]] && EZ_PICKED_BW=off
+        EZ_PICKED_BW=off
         return 0
         ;;
     2) ;;
@@ -1176,7 +1186,7 @@ menu_hysteria2() {
     ui_rule
     ui_row "混淆       $(hysteria2_obfs_on && echo "${C_GREEN}开${C_RESET}" || echo 关)"
     ui_row "端口跳跃   ${hop:-关}"
-    if [[ -n "${bw}" ]]; then ui_row "带宽       上行 ${bw% *} / 下行 ${bw#* } Mbps"; else ui_row "带宽       未设置（BBR）"; fi
+    if [[ -n "${bw}" ]]; then ui_row "带宽       上行 ${bw% *} / 下行 ${bw#* } Mbps"; else ui_row "带宽       未设置"; fi
     ui_rule
     ui_menu 1 "$(hysteria2_obfs_on && echo 关闭 || echo 打开)混淆" 2 "$([[ -n "${hop}" ]] && echo 关闭 || echo 打开)端口跳跃"
     ui_menu 3 "修改端口" 4 "设置带宽"
@@ -1185,7 +1195,7 @@ menu_hysteria2() {
     ui_rule
     ui_row "${C_DIM}混淆：隐藏 QUIC 特征，可绕过针对 QUIC 的限速，但不再像 HTTP/3，也更耗 CPU${C_RESET}"
     ui_row "${C_DIM}端口跳跃：客户端定时换端口连接，需要在安全组放行 UDP ${hop:-${EZ_HY2_PORT_RANGE}}${C_RESET}"
-    ui_row "${C_DIM}带宽：丢包率高的线路用，服务端和客户端都要设置${C_RESET}"
+    ui_row "${C_DIM}带宽：可选，Brutal 的速度上限${C_RESET}"
     ui_row "${C_DIM}改动混淆、端口跳跃或端口后，客户端需要更新订阅${C_RESET}"
     ui_bottom
     case "$(ui_ask "请选择：")" in
@@ -1205,7 +1215,7 @@ menu_hysteria2() {
         (cmd_hysteria2_set port "${port}")
         ;;
     4)
-        pick_hy2_bandwidth manage
+        pick_hy2_bandwidth
         case "${EZ_PICKED_BW}" in
         '') return 0 ;;
         off) (cmd_hysteria2_set bandwidth off) ;;
