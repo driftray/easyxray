@@ -104,6 +104,7 @@ sing-box 内核的客户端目前连不上 Reality，详见[客户端设置](doc
 - [安装](docs/guide.md#安装)：非交互式安装、无域名安装、从备份恢复
 - [客户端设置](docs/guide.md#客户端设置)：自动选择和故障切换、Hysteria2 带宽等设置
 - [网页管理与合并订阅](extras/worker/README.md)：部署 Worker、管理用户、升级 easyxray、Telegram 通知
+- [XHTTP 上下行分离（CloudFront）](extras/cloudfront/README.md)：上行直连、下行经过 CloudFront 的设置方法
 - [菜单使用说明](docs/guide.md#菜单使用说明)
 - [命令参考](docs/guide.md#命令参考)
 - [工作原理](docs/guide.md#工作原理) 和 [文件位置](docs/guide.md#文件位置)

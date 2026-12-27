@@ -182,6 +182,29 @@ x rekey hysteria2 >/dev/null 2>&1
 check "重新生成密钥后保留混淆和端口跳跃设置" jq -e '.protocols.hysteria2 | .obfs == false and .hopPorts == "16384-16402"' "${S}"
 x protocol set hysteria2 hop off >/dev/null 2>&1
 check "关闭端口跳跃后删除规则和 mport" bash -c "[[ ! -e ${R}/etc/easyxray/hop.nft ]] && ! links | grep -q mport"
+# CloudFront 节点：多一个节点，服务端配置和原来的节点不变
+cdnsub() { bash "${HERE}/easyxray" protocol set xhttp-tls cdn "$@" >/dev/null 2>&1; }
+cdntok=$(jq -r '.users[0].subToken' "${R}/etc/easyxray/state.json")
+cdnf="${R}/etc/easyxray/subscribe/${cdntok}"
+jq -S '.nodes' "${cdnf}.json" >"${R}/cdn-before.json"
+cat "${R}"/etc/easyxray/xray/*.json >"${R}/cdn-xray-before"
+check "CloudFront 域名和下行地址不正确时拒绝" bash -c "! bash ${HERE}/easyxray protocol set xhttp-tls cdn https://d1.cloudfront.net && ! bash ${HERE}/easyxray protocol set xhttp-tls cdn d1.cloudfront.net 'a b' && ! bash ${HERE}/easyxray protocol set xhttp-tls cdn"
+cdnsub d1.cloudfront.net 192.0.2.10
+check "多一个只供手动选择的 CloudFront 节点" jq -e '[.nodes[] | select(.manual)] | length == 1 and .[0].label == "XHTTP-CloudFront" and .[0].protocol == "xhttp-tls"' "${cdnf}.json"
+check "原来的节点和 Xray 配置不变" bash -c "jq -S '[.nodes[] | select(.manual | not)]' ${cdnf}.json | diff - ${R}/cdn-before.json && cat ${R}/etc/easyxray/xray/*.json | diff - ${R}/cdn-xray-before"
+cdnlink=$(jq -r '.nodes[] | select(.manual) | .link' "${cdnf}.json")
+cdnparam() {
+    local v
+    v=$(sed -n "s/.*[?&]$1=\([^&#]*\).*/\1/p" <<<"${cdnlink}")
+    printf '%b' "${v//%/\\x}"
+}
+check "链接的 extra 里有下行设置" jq -e --arg p "${xpath}" '.downloadSettings | .address == "192.0.2.10" and .port == 443 and .tlsSettings.serverName == "d1.cloudfront.net" and .xhttpSettings.host == "d1.cloudfront.net" and .xhttpSettings.path == $p' <<<"$(cdnparam extra)"
+check "链接带 Shadowrocket 的下行设置" jq -e '.[""] | .downloadTargetHost == "192.0.2.10" and .downloadTargetPort == "443" and .downloadHTTPHost == "d1.cloudfront.net"' <<<"$(cdnparam obfsParam)"
+check "上行仍然直连服务器" bash -c "[[ '${cdnlink}' == vless://*:${xport}\?* ]]"
+check "mihomo 里只能手动选择 CloudFront 节点" bash -c "[[ \$(grep -c 'XHTTP-CloudFront' ${cdnf}.yaml) == 2 ]] && grep -A6 'download-settings:' ${cdnf}.yaml | grep -q 'server: 192.0.2.10'"
+check "协议列表显示 CloudFront 节点" bash -c "bash ${HERE}/easyxray protocol list | grep -q 'CloudFront 节点已开启'"
+cdnsub off
+check "关闭后恢复原样" bash -c "jq -S .nodes ${cdnf}.json | diff - ${R}/cdn-before.json"
 check "Hysteria2 只有自己有可调整的设置" bash -c "! bash ${HERE}/easyxray protocol set xhttp-tls obfs on"
 check "HTTP/3 探测返回伪装站" hy '.streamSettings.hysteriaSettings.masquerade | .type == "file" and (.dir | endswith("/www/site"))'
 check "默认不设置带宽" jq -e '.protocols.hysteria2 | has("bandwidth") | not' "${S}"

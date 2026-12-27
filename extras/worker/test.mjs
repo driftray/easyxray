@@ -960,6 +960,23 @@ console.log('无域名与应急服务器');
   const bad = await join(bid, IP, { wake: '', address: '<script>' });
   await bad(['alice']);
   check('地址不是 IP 时忽略', (await nst()).agents[bid].host === '' && !(await nst()).agents[bid].noDomain);
+  // 经过 CloudFront 的节点：只供手动选择，协议限制跟随 XHTTP-TLS
+  const { key: cfKey } = await npost('agent-key', { id: jp });
+  const withCdn = (n, manual) => {
+    const list = sampleNodes(n, 'jp.example.com').nodes;
+    return [...list, { ...list[2], label: 'XHTTP-CloudFront', link: list[2].link.replace(/#.*/, '&extra=%7B%7D#' + n + '_XHTTP-CloudFront'), manual }];
+  };
+  const syncCdn = (names, manual) => call('/agent/sync', { method: 'POST', headers: { Authorization: 'Bearer ' + cfKey }, body: JSON.stringify({ version: '1.2.0', wake: '', users: names.map((n) => ({ email: n + '@xray.fake', nodes: withCdn(n, manual) })), conflicts: [] }) });
+  await npost('user-add', { name: 'xhttp', servers: [jp], protocols: ['xhttp-tls'] });
+  await syncCdn(['alice', 'limited', 'xhttp'], true);
+  const linksOf = async (name) => decode(await (await call('/s/' + (await nst()).users.find((u) => u.name === name).token)).text()).trim().split('\n');
+  const cf = (await linksOf('alice')).find((l) => l.endsWith('#JP_XHTTP-CloudFront'));
+  check('订阅里有 CloudFront 节点，参数保留', Boolean(cf) && cf.includes('&extra=%7B%7D'));
+  g = await groupsOf(token);
+  check('CloudFront 节点只能手动选择', g['节点选择'].includes('JP_XHTTP-CloudFront') && ['自动选择', '故障切换', 'JP_自动选择'].every((k) => g[k].length > 0 && !g[k].includes('JP_XHTTP-CloudFront')));
+  check('CloudFront 节点跟随 XHTTP-TLS 的协议限制', (await linksOf('xhttp')).length === 2 && !(await linksOf('limited')).some((l) => l.includes('CloudFront')));
+  await syncCdn(['alice', 'limited', 'xhttp'], 'yes');
+  check('manual 只认 true', (await groupsOf(token))['自动选择'].includes('JP_XHTTP-CloudFront'));
 }
 
 console.log('Cloudflare Access 登录');

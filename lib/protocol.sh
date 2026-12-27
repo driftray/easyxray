@@ -115,11 +115,24 @@ link_name() {
     Reality) title=Reality-Vision ;;
     Hy2) title=Hysteria2 ;;
     XHTTP) title=XHTTP-TLS ;;
+    XHTTPCDN) title=XHTTP-CloudFront ;;
     RealityXHTTP) title=Reality-XHTTP ;;
     Vision) title=TLS-Vision ;;
     *) title=$2 ;;
     esac
     printf '%s_%s' "${1%@*}" "${title}"
+}
+
+# 每个节点一行：协议、生成链接的函数、生成 mihomo 片段的函数。
+# 一般一个协议一个节点；XHTTP-TLS 设置了 CloudFront 时多一个，只供手动选择
+node_list() {
+    local p
+    while read -r p; do
+        [[ -z "${p}" ]] && continue
+        printf '%s link mihomo\n' "${p}"
+        [[ "${p}" == xhttp-tls && -n "$(xhttp_tls_cdn_host)" ]] && printf '%s cdn_link cdn_mihomo\n' "${p}"
+    done < <(enabled_protocols)
+    return 0
 }
 
 # 加载协议模块

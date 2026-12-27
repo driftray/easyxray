@@ -71,22 +71,22 @@ EZ_TEST_URL=https://www.gstatic.com/generate_204
 
 # 一个用户的全部分享链接
 user_links() {
-    local uuid=$1 email=$2 p
-    while read -r p; do
-        [[ -z "${p}" ]] && continue
-        proto_call "${p}" link "${uuid}" "${email}"
-    done < <(enabled_protocols)
+    local uuid=$1 email=$2 p link
+    while read -r p link _; do
+        proto_call "${p}" "${link}" "${uuid}" "${email}"
+    done < <(node_list)
 }
 
 # 一个用户的 mihomo 配置：默认自动选择延迟最低的节点，也可以改成故障切换（按顺序用第一个能连上的）或手动选节点。
 # 其余流量规则由客户端决定
 user_mihomo() {
-    local uuid=$1 email=$2 p proxies group
-    proxies=$(while read -r p; do
-        [[ -z "${p}" ]] && continue
-        proto_call "${p}" mihomo "${uuid}" "${email}" || exit 1
-    done < <(enabled_protocols)) || return 1
+    local uuid=$1 email=$2 p mihomo proxies group auto
+    proxies=$(while read -r p _ mihomo; do
+        proto_call "${p}" "${mihomo}" "${uuid}" "${email}" || exit 1
+    done < <(node_list)) || return 1
     group=$(sed -n 's/^  - name: \(".*"\)$/      - \1/p' <<<"${proxies}")
+    # 经过 CloudFront 的节点有流量额度，不参与自动选择和故障切换
+    auto=$(grep -vF "$(link_name "${email}" XHTTPCDN)\"" <<<"${group}")
     cat <<EOF
 proxies:
 ${proxies}
@@ -103,31 +103,33 @@ ${group}
     interval: 300
     tolerance: 50
     proxies:
-${group}
+${auto}
   - name: 故障切换
     type: fallback
     url: ${EZ_TEST_URL}
     interval: 300
     proxies:
-${group}
+${auto}
 rules:
   - MATCH,easyxray
 EOF
 }
 
 # 一个用户的 JSON 订阅，给合并订阅等程序读取：每个节点带协议、显示名、分享链接和 mihomo 配置片段。
-# label 是节点名里协议的部分（节点名 = 用户名_label），合并时可以换成「服务器名_label」
+# label 是节点名里协议的部分（节点名 = 用户名_label），合并时可以换成「服务器名_label」。
+# manual 为 true 的节点只供手动选择，不参与自动选择和故障切换
 user_json() {
-    local uuid=$1 email=$2 p link mihomo name nodes='[]'
-    while read -r p; do
-        [[ -z "${p}" ]] && continue
-        link=$(proto_call "${p}" link "${uuid}" "${email}") || return 1
-        mihomo=$(proto_call "${p}" mihomo "${uuid}" "${email}") || return 1
+    local uuid=$1 email=$2 p link mihomo name manual nodes='[]'
+    while read -r p link mihomo; do
+        manual=false
+        [[ "${link}" == cdn_link ]] && manual=true
+        link=$(proto_call "${p}" "${link}" "${uuid}" "${email}") || return 1
+        mihomo=$(proto_call "${p}" "${mihomo}" "${uuid}" "${email}") || return 1
         name=$(urldecode_name "${link}")
         nodes=$(jq -c --arg p "${p}" --arg t "$(proto_call "${p}" title)" --arg n "${name}" \
-            --arg l "${name#"${email%@*}_"}" --arg link "${link}" --arg m "${mihomo}" \
-            '. + [{protocol: $p, title: $t, name: $n, label: $l, link: $link, mihomo: $m}]' <<<"${nodes}") || return 1
-    done < <(enabled_protocols)
+            --arg l "${name#"${email%@*}_"}" --arg link "${link}" --arg m "${mihomo}" --argjson manual "${manual}" \
+            '. + [{protocol: $p, title: $t, name: $n, label: $l, link: $link, mihomo: $m} + (if $manual then {manual: true} else {} end)]' <<<"${nodes}") || return 1
+    done < <(node_list)
     jq -n --arg v "${EZ_VERSION}" --argjson nodes "${nodes}" '{format: "easyxray-nodes", version: 1, generator: ("easyxray " + $v), nodes: $nodes}'
 }
 
@@ -141,8 +143,8 @@ render_subscriptions() {
     json=$(user_json "${id}" "${user}@x.fake") || return 1
     links=$(jq -r '.nodes[].link' <<<"${json}") || return 1
     yaml=$(user_mihomo "${id}" "${user}@x.fake") || return 1
-    # 每个启用的协议都要有一个节点，并且有地址和端口
-    count=$(enabled_protocols | grep -c .)
+    # 应有的节点一个都不能少，并且有地址和端口
+    count=$(node_list | grep -c .)
     jq -e --argjson n "${count}" '(.nodes | length) == $n and $n > 0 and all(.nodes[]; .link | test("^[a-z0-9]+://[^@]+@[^?]+:[0-9]+[?]"))' <<<"${json}" >/dev/null || return 1
     [[ "$(grep -c '^  - name: "' <<<"${yaml}")" == "${count}" ]] || return 1
     users=$(jq -r '.users[] | [.uuid, .email, .subToken] | @tsv' "${EZ_STATE}") || return 1

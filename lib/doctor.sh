@@ -54,6 +54,13 @@ ez_doctor() {
             doc_bad "Hysteria2 端口跳跃已开启，但转发规则没有加载（运行 easyxray apply 修复）"
         fi
     fi
+    if protocol_enabled xhttp-tls && [[ -n "$(xhttp_tls_cdn_host)" ]]; then
+        if [[ "$(xhttp_tls_cdn_code "$(xhttp_tls_cdn_host)")" == 200 ]]; then
+            doc_ok "CloudFront 节点：$(xhttp_tls_cdn_note)，回源正常"
+        else
+            doc_warn "CloudFront 节点：通过 $(xhttp_tls_cdn_host) 访问不到这台服务器，请检查 AWS 上的分配"
+        fi
+    fi
     doc_warn "云服务商的安全组需要放行：$(cloud_ports | sort -u | tr '\n' ' ')（从服务器内部无法检测）"
 
     info "系统"

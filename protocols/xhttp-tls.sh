@@ -86,3 +86,55 @@ xhttp_tls_mihomo() {
       mode: auto
 EOF
 }
+
+# 下行经过 CloudFront（可选）：上行仍然直连，多一个单独的节点，原来的节点和服务端配置都不变。
+# cdn.host 是 CloudFront 的域名，cdn.address 是客户端连接的地址（默认和 host 相同，也可以指定节点 IP）
+xhttp_tls_cdn_host() { proto_get xhttp-tls .cdn.host; }
+xhttp_tls_cdn_note() {
+    local host address
+    host=$(xhttp_tls_cdn_host)
+    address=$(proto_get xhttp-tls .cdn.address)
+    if [[ "${address}" == "${host}" ]]; then printf '%s' "${host}"; else printf '%s（%s）' "${host}" "${address}"; fi
+}
+
+xhttp_tls_set_cdn() {
+    if [[ "$1" == off ]]; then
+        state_update 'del(.protocols["xhttp-tls"].cdn)'
+    else
+        proto_set xhttp-tls '{cdn: {host: $host, address: $address}}' --arg host "$1" --arg address "${2:-$1}"
+    fi
+}
+
+# 经过 CloudFront 能不能访问到这台服务器的网站
+xhttp_tls_cdn_code() { curl -s -o /dev/null -m 15 -w '%{http_code}' "https://$1/" 2>/dev/null; }
+
+# 标准链接加上 extra；obfs 和 obfsParam 是 Shadowrocket 的写法，其他客户端会忽略
+xhttp_tls_cdn_link() {
+    local uuid=$1 name=$2 link extra param
+    link=$(xhttp_tls_link "${uuid}" "${name}")
+    extra=$(jq -cn --argjson c "$(proto_get xhttp-tls .cdn)" --arg p "$(proto_get xhttp-tls .path)" '{downloadSettings: {
+        address: $c.address, port: 443, network: "xhttp", security: "tls",
+        tlsSettings: {serverName: $c.host, alpn: ["h2"], fingerprint: "chrome"},
+        xhttpSettings: {host: $c.host, path: $p, mode: "auto"}}}')
+    param=$(jq -cn --argjson c "$(proto_get xhttp-tls .cdn)" --arg d "$(state_get .domain)" '{
+        "": {downloadServerName: $c.host, downloadHTTPHost: $c.host, downloadTargetHost: $c.address, downloadTargetPort: "443"}, Host: $d}')
+    printf '%s&extra=%s&obfs=xhttp&obfsParam=%s#%s\n' "${link%%#*}" "$(urlencode "${extra}")" "$(urlencode "${param}")" \
+        "$(urlencode "$(link_name "${name}" XHTTPCDN)")"
+}
+
+xhttp_tls_cdn_mihomo() {
+    local uuid=$1 name=$2 host
+    host=$(xhttp_tls_cdn_host)
+    xhttp_tls_mihomo "${uuid}" "${name}" | sed "1s/.*/  - name: \"$(link_name "${name}" XHTTPCDN)\"/"
+    cat <<EOF
+      download-settings:
+        path: $(proto_get xhttp-tls .path)
+        host: ${host}
+        server: $(proto_get xhttp-tls .cdn.address)
+        port: 443
+        tls: true
+        alpn: [h2]
+        servername: ${host}
+        client-fingerprint: chrome
+EOF
+}

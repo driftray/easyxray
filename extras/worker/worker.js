@@ -13,7 +13,7 @@
 // 部署方法见同目录的 README.md。
 
 // 管理页面自己的版本，和 easyxray 的版本无关。修改时同时改 VERSION 文件，已部署的页面靠它检查新版本
-const WORKER_VERSION = '2.4.1';
+const WORKER_VERSION = '2.5.0';
 const PROTOCOLS = [
   ['reality-vision', 'Reality-Vision'],
   ['hysteria2', 'Hysteria2'],
@@ -202,7 +202,7 @@ async function pull(server) {
 function cleanNodes(list) {
   return list
     .filter((n) => n && typeof n.link === 'string' && typeof n.mihomo === 'string' && typeof n.label === 'string')
-    .map((n) => ({ protocol: String(n.protocol || ''), label: n.label, link: n.link.trim(), mihomo: n.mihomo }));
+    .map((n) => ({ protocol: String(n.protocol || ''), label: n.label, link: n.link.trim(), mihomo: n.mihomo, ...(n.manual === true ? { manual: true } : {}) }));
 }
 
 // 把拉取结果写进缓存；失败时保留上次的节点
@@ -1021,7 +1021,7 @@ function mergeNodes(servers, lists, protocols) {
       let name = server + '_' + n.label;
       for (let k = 2; used.has(name); k++) name = server + '_' + n.label + '_' + k;
       used.add(name);
-      nodes.push({ server, standby: Boolean(s.standby), protocol: n.protocol, name, link: renameLink(n.link, name), mihomo: renameMihomo(n.mihomo, name) });
+      nodes.push({ server, standby: Boolean(s.standby), manual: Boolean(n.manual), protocol: n.protocol, name, link: renameLink(n.link, name), mihomo: renameMihomo(n.mihomo, name) });
     }
   });
   return nodes;
@@ -1096,16 +1096,18 @@ function mihomoConfig(nodes) {
       .concat(['    proxies:', items(list)])
       .join('\n');
   const all = nodes.map((n) => n.name);
-  const regular = nodes.filter((n) => !n.standby).map((n) => n.name);
-  const servers = [...new Set(nodes.map((n) => n.server))];
-  const perServer = servers.length > 1 ? servers.map((s) => [s + '_自动选择', nodes.filter((n) => n.server === s).map((n) => n.name)]) : [];
+  const auto = nodes.filter((n) => !n.manual); // 只供手动选择的节点（例如经过 CloudFront 的）不参与自动选择和故障切换
+  const regular = auto.filter((n) => !n.standby).map((n) => n.name);
+  const autoAll = auto.length ? auto.map((n) => n.name) : all;
+  const servers = [...new Set(auto.map((n) => n.server))];
+  const perServer = servers.length > 1 ? servers.map((s) => [s + '_自动选择', auto.filter((n) => n.server === s).map((n) => n.name)]) : [];
   return [
     'proxies:',
     nodes.map((n) => n.mihomo).join('\n'),
     'proxy-groups:',
     group('节点选择', 'select', ['自动选择', '故障切换', ...perServer.map((g) => g[0]), ...all]),
-    group('自动选择', 'url-test', regular.length ? regular : all),
-    group('故障切换', 'fallback', all),
+    group('自动选择', 'url-test', regular.length ? regular : autoAll),
+    group('故障切换', 'fallback', autoAll),
     ...perServer.map((g) => group(g[0], 'url-test', g[1])),
     'rules:',
     '  - MATCH,节点选择',

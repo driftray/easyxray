@@ -370,6 +370,8 @@ Hysteria2 默认使用 BBR，不用填写带宽。丢包率高的线路可以在
 
 打开端口跳跃后，在云服务商的安全组中放行整段 UDP 端口。
 
+XHTTP-TLS 开启后，选择它可以增加 CloudFront 节点（上行直连，下行经过 CloudFront），需要先在 AWS 创建分配，见 [XHTTP 上下行分离](../extras/cloudfront/README.md)。
+
 - 首次开启时自动分配端口并生成密钥；关闭后再开启，沿用原来的端口和密钥。
 - 有域名时 Reality-Vision 也可以关闭，关闭后 TCP 443 由 Nginx 直接提供伪装站和订阅，订阅地址不变；无域名模式不能关闭。至少要保留一个协议。
 - 开启新协议后，在云服务商的安全组中放行它的端口，然后在客户端中更新订阅。
@@ -475,6 +477,7 @@ tail -f /etc/easyxray/log/error.log /etc/easyxray/log/access.log
 ```bash
 ezx                                   # 进入菜单
 ezx help                              # 查看帮助
+ezx help protocol                     # 查看某个命令的参数（install、protocol、route）
 
 # 协议
 ezx protocol list
@@ -485,6 +488,7 @@ ezx protocol set hysteria2 port 16390  # 修改 Hysteria2 端口
 ezx protocol set hysteria2 obfs on     # Hysteria2 混淆（off 为关闭）
 ezx protocol set hysteria2 hop on      # 端口跳跃，默认 16384-16402，也可以写范围（off 为关闭）
 ezx protocol set hysteria2 bandwidth 1000 1000  # 服务端上行、下行带宽上限（Mbps，可选），test 为现场测速，off 为清除
+ezx protocol set xhttp-tls cdn dxxxxxxxx.cloudfront.net  # 增加下行经过 CloudFront 的节点，后面可以加下行地址（off 为关闭）
 ezx target probe [域名]                # 无域名安装：探测伪装域名
 ezx target set www.example.com         # 无域名安装：更换伪装域名
 
