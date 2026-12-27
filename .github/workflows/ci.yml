@@ -19,10 +19,10 @@ jobs:
           node-version: 24
 
       - name: 语法检查
-        run: bash -n easyxray install.sh lib/*.sh protocols/*.sh tests/*.sh tools/*.sh extras/cloudfront/*.sh
+        run: bash -n easyxray install.sh lib/*.sh protocols/*.sh tests/*.sh tools/*.sh
 
       - name: shellcheck
-        run: shellcheck -x easyxray install.sh lib/*.sh protocols/*.sh tests/*.sh tools/*.sh extras/cloudfront/*.sh
+        run: shellcheck -x easyxray install.sh lib/*.sh protocols/*.sh tests/*.sh tools/*.sh
 
       - name: 下载 Xray
         run: |

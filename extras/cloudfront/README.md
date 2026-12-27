@@ -108,17 +108,6 @@ sudo ezx protocol set xhttp-tls cdn dxxxxxxxx.cloudfront.net 192.0.2.10
 
 指定 IP 不是 AWS 支持的用法，IP 变化后需要重新设置；默认域名没有这个问题。
 
-### 单独生成链接
-
-不同运营商默认分到的节点不同。每台服务器只能设置一个下行地址，需要多个时，用本目录的 [`link.sh`](link.sh) 单独生成链接：
-
-```bash
-wget -N https://raw.githubusercontent.com/driftray/easyxray/main/extras/cloudfront/link.sh
-bash link.sh dxxxxxxxx.cloudfront.net 192.0.2.10
-```
-
-按提示粘贴 `ezx sub` 中的 XHTTP-TLS 链接。脚本需要 `jq`，只转换文本，不联网，也不修改服务器。生成的链接不会进入订阅，需要手动导入。链接包含节点凭据，不要公开。
-
 ### 手动填写
 
 **v2rayN**：复制原来的 XHTTP-TLS 节点，在传输设置的 `extra` 中填写，`path` 与原节点相同：
