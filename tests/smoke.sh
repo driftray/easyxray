@@ -399,6 +399,7 @@ if command -v node >/dev/null 2>&1 && node -e 'require("node:sqlite")' 2>/dev/nu
     check "密钥不对时拒绝接入，不改状态" bash -c "! bash ${HERE}/easyxray worker join ${W} $(printf '%064d' 0) && jq -e '.worker == null' ${S}"
     x worker join "${W}" "${wkey}" >/dev/null 2>&1
     check "接入后 Worker 显示已同步" wstate ".agents[\"${sid}\"] | .joined and (.pending | not)"
+    check "管理页面显示这台服务器的 Xray 版本" wstate ".agents[\"${sid}\"].xray == \"v$("${XRAY}" version | awk 'NR==1{print $2}')\""
     check "接入后配置有效，接口只监听本机" bash -c "jq -e '.api.listen == \"127.0.0.1:31309\"' ${C} && grep -q easyxray_wake ${R}/etc/nginx/conf.d/easyxray.conf"
     check "接入后 Xray 配置校验通过" xray_ok
     before=$(jq -c '.users' "${S}")
@@ -442,7 +443,7 @@ if command -v node >/dev/null 2>&1 && node -e 'require("node:sqlite")' 2>/dev/nu
     perl -pi -e 's/^EZ_VERSION=.*/EZ_VERSION=0.0.2/' "${UREL}/src/lib/common.sh"
     (cd "${UREL}/src" && tar -czf ../easyxray.tar.gz .)
     echo "$(printf '%064d' 0)  easyxray.tar.gz" >"${UREL}/easyxray.tar.gz.sha256"
-    ux() { EZ_HOME="${UP}" EZ_RELEASE_BASE="file://${UREL}" EZ_TEST_LATEST=0.0.2 EZ_TEST_UPGRADE=1 bash "${UP}/easyxray" "$@"; }
+    ux() { EZ_HOME="${UP}" EZ_RELEASE_BASE="file://${UREL}" EZ_TEST_LATEST=${test_latest:-0.0.2} EZ_TEST_UPGRADE=1 bash "${UP}/easyxray" "$@"; }
     upgrade() { wstate ".agents[\"${sid}\"] | $1"; }
     ux worker sync >/dev/null 2>&1
     adm server-refresh '{}' >/dev/null
@@ -459,6 +460,14 @@ if command -v node >/dev/null 2>&1 && node -e 'require("node:sqlite")' 2>/dev/nu
         adm agent-upgrade '{}' >/dev/null
         ux worker sync >/dev/null 2>&1
         check "从管理页面升级：完成后上报新版本" bash -c "$(declare -f wstate upgrade); W=${W} sid=${sid}; upgrade '.upgrade == \"\" and .version == \"0.0.2\"' && grep -q '^EZ_VERSION=0.0.2' ${UP}/lib/common.sh"
+        # Xray 的下载在测试模式下不能执行，这里检查类型能传到服务器、失败原因能传回来；真实升级在测试服务器上做
+        if upgrade .xrayOutdated >/dev/null 2>&1; then
+            adm agent-upgrade "{\"id\":\"${sid}\",\"kind\":\"xray\"}" >/dev/null
+            test_latest=99.0.0 ux worker sync >/dev/null 2>&1
+            check "从管理页面升级 Xray：失败时上报原因，版本不变" bash -c "$(declare -f wstate upgrade); W=${W} sid=${sid}; upgrade '.upgrade == \"failed\" and .upgradeKind == \"xray\" and (.upgradeError | contains(\"测试模式\")) and .xrayOutdated and .version == \"0.0.2\"'"
+        else
+            check "Xray 已是最新时管理页面不能升级" bash -c "$(declare -f adm); W=${W}; adm agent-upgrade '{\"id\":\"${sid}\",\"kind\":\"xray\"}' | grep -q error"
+        fi
         check "升级后用户不变，配置有效" bash -c "[[ '$(managed)' == '[\"li@xray.fake\",\"wang@xray.fake\"]' ]] && jq -e . ${C}"
     else
         echo "  跳过：Worker 查不到最新版本（没有网络）"

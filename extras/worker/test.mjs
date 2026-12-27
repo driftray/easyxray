@@ -51,6 +51,7 @@ let fetches = 0;
 const sent = []; // 发出的 Telegram 消息
 let telegramDown = false;
 let latestRelease = '1.0.0';
+let latestXray = '26.11.9';
 let latestWorker = '';
 let accessJwks = [];
 let certFetches = 0;
@@ -64,6 +65,7 @@ globalThis.fetch = async (url, opts) => {
     return Response.json({ ok: true, result: {} });
   }
   if (u.startsWith('https://raw.githubusercontent.com/')) return latestWorker ? new Response(latestWorker) : new Response('404: Not Found', { status: 404 });
+  if (u.startsWith('https://github.com/XTLS/Xray-core/')) return new Response(null, { status: 302, headers: { Location: 'https://github.com/XTLS/Xray-core/releases/tag/v' + latestXray } });
   if (u.startsWith('https://github.com/')) return new Response(null, { status: 302, headers: { Location: 'https://github.com/driftray/easyxray/releases/tag/v' + latestRelease } });
   if (u === 'https://team.cloudflareaccess.com/cdn-cgi/access/certs') {
     certFetches++;
@@ -544,7 +546,7 @@ console.log('从管理页面升级');
   const keys = [];
   for (const id of ids) keys.push((await (await upost('agent-key', { id })).json()).key);
   const ver = ['1.0.0', '1.0.0', '1.0.0'];
-  const sync = async (i, up) => (await go('/agent/sync', { method: 'POST', headers: { Authorization: 'Bearer ' + keys[i] }, body: JSON.stringify({ version: ver[i], wake: 'https://' + hosts[i] + '.example.com/s/' + 'f'.repeat(32) + '/wake', users: [], conflicts: [], upgrade: { allowed: true, ...up } }) })).json();
+  const sync = async (i, up, xray) => (await go('/agent/sync', { method: 'POST', headers: { Authorization: 'Bearer ' + keys[i] }, body: JSON.stringify({ version: ver[i], xray, wake: 'https://' + hosts[i] + '.example.com/s/' + 'f'.repeat(32) + '/wake', users: [], conflicts: [], upgrade: { allowed: true, ...up } }) })).json();
   const ucron = () => worker.scheduled({}, uenv, uctx);
   const wokenHosts = async () => {
     await Promise.all(bg.splice(0));
@@ -592,6 +594,36 @@ console.log('从管理页面升级');
   await sync(2);
   await upost('agent-upgrade', { id: ids[2] });
   check('通知后才关闭的，算失败并说明原因', (await sync(2, { allowed: false })).upgrade === undefined && (await ust()).agents[ids[2]].upgradeError.includes('不允许'));
+  // 升级 Xray：只能一台一台来，旧版 easyxray 不上报 Xray 版本，不能升级
+  latestXray = '26.12.22';
+  await upost('check-latest');
+  const xup = (i) => upost('agent-upgrade', { id: ids[i], kind: 'xray' });
+  await sync(0);
+  check('没有上报 Xray 版本的服务器不能升级 Xray', !(await ust()).agents[ids[0]].xrayOutdated && (await xup(0)).status === 400);
+  await sync(0, {}, 'v26.11.9');
+  await sync(1, {}, 'v26.12.22');
+  u = await ust();
+  check('只有 Xray 不是最新的服务器可以升级', u.latestXray === '26.12.22' && u.agents[ids[0]].xrayOutdated && !u.agents[ids[1]].xrayOutdated && (await xup(1)).status === 400);
+  check('不能一次升级全部服务器的 Xray', (await upost('agent-upgrade', { kind: 'xray' })).status === 400);
+  await wokenHosts();
+  await xup(0);
+  const x1 = await sync(0, {}, 'v26.11.9');
+  check('通知时说明升级的是 Xray，不带版本和地址', (await wokenHosts()) === 'a' && x1.upgradeKind === 'xray' && Object.keys(x1).sort().join() === 'ok,upgrade,upgradeKind,users');
+  await sync(0, { id: x1.upgrade, state: 'failed', error: 'Xray 文件校验失败' }, 'v26.11.9');
+  u = (await ust()).agents[ids[0]];
+  check('Xray 升级失败时显示原因', u.upgrade === 'failed' && u.upgradeKind === 'xray' && u.upgradeError === 'Xray 文件校验失败');
+  await sync(0, { id: x1.upgrade, state: 'failed', error: 'Xray 文件校验失败' }, 'v26.12.22');
+  check('手动升好后不再显示失败', (await ust()).agents[ids[0]].upgrade === '');
+  await sync(0, {}, 'v26.11.9');
+  await xup(0);
+  const x2 = (await sync(0, {}, 'v26.11.9')).upgrade;
+  await sync(0, { id: x2, state: 'done' }, 'v26.12.22');
+  u = (await ust()).agents[ids[0]];
+  check('Xray 升级完成', u.upgrade === '' && u.xray === 'v26.12.22' && !u.xrayOutdated);
+  latestRelease = '1.0.11';
+  await upost('check-latest');
+  await upost('agent-upgrade', { id: ids[0] });
+  check('之后升级 easyxray 不会当成 Xray', (await sync(0, {}, 'v26.12.22')).upgradeKind === undefined);
 }
 
 console.log('全部服务器与添加服务器时选择用户');
@@ -611,7 +643,7 @@ console.log('全部服务器与添加服务器时选择用户');
   };
   const [first] = await Promise.all([ast(), ast()]);
   check('1.0 的数据库自动升级，原有用户保留且不是「全部服务器」', first.users.length === 1 && first.users[0].all === false);
-  check('升级只做一次', aenv.DB.sql.prepare("SELECT value FROM settings WHERE key = 'schema'").get().value === '5');
+  check('升级只做一次', aenv.DB.sql.prepare("SELECT value FROM settings WHERE key = 'schema'").get().value === '6');
   const s1 = (await (await apost('server-add', { name: 'A' })).json()).id;
   const syncA = await join(s1, 'a');
   await syncA([]);
@@ -975,6 +1007,12 @@ console.log('无域名与应急服务器');
   g = await groupsOf(token);
   check('CloudFront 节点只能手动选择', g['节点选择'].includes('JP_XHTTP-CloudFront') && ['自动选择', '故障切换', 'JP_自动选择'].every((k) => g[k].length > 0 && !g[k].includes('JP_XHTTP-CloudFront')));
   check('CloudFront 节点跟随 XHTTP-TLS 的协议限制', (await linksOf('xhttp')).length === 2 && !(await linksOf('limited')).some((l) => l.includes('CloudFront')));
+  const syncXray = async (xray) => {
+    await call('/agent/sync', { method: 'POST', headers: { Authorization: 'Bearer ' + cfKey }, body: JSON.stringify({ version: '1.2.1', xray, wake: '', users: ['alice', 'limited', 'xhttp'].map((n) => ({ email: n + '@xray.fake', nodes: withCdn(n, true) })), conflicts: [] }) });
+    return (await nst()).agents[jp].xray;
+  };
+  check('显示服务器上报的 Xray 版本', (await syncXray('v26.12.22')) === 'v26.12.22');
+  check('没有上报或格式不对时不显示', (await syncXray(undefined)) === '' && (await syncXray('<b>')) === '');
   await syncCdn(['alice', 'limited', 'xhttp'], 'yes');
   check('manual 只认 true', (await groupsOf(token))['自动选择'].includes('JP_XHTTP-CloudFront'));
 }

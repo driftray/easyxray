@@ -823,7 +823,8 @@ cmd_log() {
 remove_system_files() {
     no_system && return 0
     systemctl disable --now easyxray >/dev/null 2>&1
-    rm -f /etc/systemd/system/easyxray.service
+    rm -f /etc/systemd/system/easyxray.service "${EZ_LOGROTATE_DROPIN}"
+    rmdir "${EZ_LOGROTATE_DROPIN%/*}" 2>/dev/null
     systemctl daemon-reload
     rm -f "${EZ_NGINX_CONF}" /etc/logrotate.d/easyxray /etc/letsencrypt/renewal-hooks/deploy/easyxray.sh
     nginx -t >/dev/null 2>&1 && systemctl reload nginx
@@ -1624,7 +1625,7 @@ main() {
     rekey) cmd_rekey "$@" ;;
     target) cmd_target "$@" ;;
     backup) need_installed; ez_backup "$@" ;;
-    apply) require_root; need_installed; ensure_security; install_service; ez_apply && ok "配置已更新" ;;
+    apply) require_root; need_installed; ensure_security; install_logrotate; install_service; ez_apply && ok "配置已更新" ;;
     rollback) require_root; need_installed; ez_rollback ;;
     doctor) need_installed; ez_doctor ;;
     uninstall) cmd_uninstall "$@" ;;

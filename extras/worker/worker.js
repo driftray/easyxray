@@ -13,7 +13,7 @@
 // 部署方法见同目录的 README.md。
 
 // 管理页面自己的版本，和 easyxray 的版本无关。修改时同时改 VERSION 文件，已部署的页面靠它检查新版本
-const WORKER_VERSION = '2.5.0';
+const WORKER_VERSION = '2.6.0';
 const PROTOCOLS = [
   ['reality-vision', 'Reality-Vision'],
   ['hysteria2', 'Hysteria2'],
@@ -32,6 +32,7 @@ const ADMIN_USER = 'admin';
 const USER_DOMAIN = '@xray.fake'; // 服务器上的用户是「用户名@xray.fake」
 const MAX_REPORT = 4 * 1024 * 1024;
 const RELEASES_URL = 'https://github.com/driftray/easyxray/releases/latest';
+const XRAY_RELEASES_URL = 'https://github.com/XTLS/Xray-core/releases/latest';
 const WORKER_VERSION_URL = 'https://raw.githubusercontent.com/driftray/easyxray/main/extras/worker/VERSION';
 const LATEST_MS = 6 * 60 * 60 * 1000; // 多久检查一次 easyxray 和管理页面的新版本
 const STALE_MS = 30 * 60 * 1000; // 服务器每 10 分钟同步一次，多久没有同步算中断
@@ -222,12 +223,12 @@ async function saveNodes(env, server, old, got) {
 // usage_last 每台服务器最近报上来的累计值，usage_daily 每天的用量（按设置的时区分天）。共用账户的用量记在 SHARED 名下。
 // 服务器实际有的用户（agents.reported）和应有的不同，就是还没同步，定时任务会再唤醒它。
 
-const SCHEMA_VERSION = 5;
+const SCHEMA_VERSION = 6;
 const SCHEMA = [
   'CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL)',
   "CREATE TABLE IF NOT EXISTS users (id TEXT PRIMARY KEY, name TEXT NOT NULL UNIQUE, note TEXT NOT NULL, token TEXT NOT NULL UNIQUE, enabled INTEGER NOT NULL, protocols TEXT, expires_at INTEGER, reminded TEXT NOT NULL DEFAULT '', created_at INTEGER NOT NULL, all_servers INTEGER NOT NULL DEFAULT 0)",
   'CREATE TABLE IF NOT EXISTS user_servers (user_id TEXT NOT NULL, server_id TEXT NOT NULL, rotate INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (user_id, server_id))',
-  "CREATE TABLE IF NOT EXISTS agents (server_id TEXT PRIMARY KEY, key_hash TEXT NOT NULL UNIQUE, wake_url TEXT NOT NULL DEFAULT '', address TEXT NOT NULL DEFAULT '', reported TEXT NOT NULL DEFAULT '[]', conflicts TEXT NOT NULL DEFAULT '[]', version TEXT NOT NULL DEFAULT '', last_seen INTEGER NOT NULL DEFAULT 0, can_upgrade INTEGER NOT NULL DEFAULT 0, upgrade_state TEXT NOT NULL DEFAULT '', upgrade_id TEXT NOT NULL DEFAULT '', upgrade_error TEXT NOT NULL DEFAULT '', upgrade_at INTEGER NOT NULL DEFAULT 0, left_at INTEGER NOT NULL DEFAULT 0, stale TEXT NOT NULL DEFAULT '')",
+  "CREATE TABLE IF NOT EXISTS agents (server_id TEXT PRIMARY KEY, key_hash TEXT NOT NULL UNIQUE, wake_url TEXT NOT NULL DEFAULT '', address TEXT NOT NULL DEFAULT '', reported TEXT NOT NULL DEFAULT '[]', conflicts TEXT NOT NULL DEFAULT '[]', version TEXT NOT NULL DEFAULT '', xray TEXT NOT NULL DEFAULT '', last_seen INTEGER NOT NULL DEFAULT 0, can_upgrade INTEGER NOT NULL DEFAULT 0, upgrade_state TEXT NOT NULL DEFAULT '', upgrade_kind TEXT NOT NULL DEFAULT '', upgrade_id TEXT NOT NULL DEFAULT '', upgrade_error TEXT NOT NULL DEFAULT '', upgrade_at INTEGER NOT NULL DEFAULT 0, left_at INTEGER NOT NULL DEFAULT 0, stale TEXT NOT NULL DEFAULT '')",
   'CREATE TABLE IF NOT EXISTS user_nodes (server_id TEXT NOT NULL, name TEXT NOT NULL, nodes TEXT NOT NULL, updated_at INTEGER NOT NULL, PRIMARY KEY (server_id, name))',
   'CREATE TABLE IF NOT EXISTS usage_last (server_id TEXT NOT NULL, name TEXT NOT NULL, user_id TEXT NOT NULL, epoch TEXT NOT NULL, up INTEGER NOT NULL, down INTEGER NOT NULL, total_up INTEGER NOT NULL, total_down INTEGER NOT NULL, used_at INTEGER NOT NULL, PRIMARY KEY (server_id, name))',
   'CREATE TABLE IF NOT EXISTS usage_daily (day TEXT NOT NULL, user_id TEXT NOT NULL, server_id TEXT NOT NULL, up INTEGER NOT NULL, down INTEGER NOT NULL, PRIMARY KEY (day, user_id, server_id))',
@@ -261,7 +262,7 @@ async function prepareDb(env) {
   if (r && Number(r.value) >= SCHEMA_VERSION) return;
   await d.batch(SCHEMA.map((s) => d.prepare(s)));
   // 早期版本建的表没有这些列；已经有时会报重复，忽略
-  for (const col of ["agents ADD COLUMN address TEXT NOT NULL DEFAULT ''", 'users ADD COLUMN all_servers INTEGER NOT NULL DEFAULT 0', 'agents ADD COLUMN left_at INTEGER NOT NULL DEFAULT 0', "agents ADD COLUMN stale TEXT NOT NULL DEFAULT ''", 'user_servers ADD COLUMN rotate INTEGER NOT NULL DEFAULT 0']) {
+  for (const col of ["agents ADD COLUMN address TEXT NOT NULL DEFAULT ''", 'users ADD COLUMN all_servers INTEGER NOT NULL DEFAULT 0', 'agents ADD COLUMN left_at INTEGER NOT NULL DEFAULT 0', "agents ADD COLUMN stale TEXT NOT NULL DEFAULT ''", 'user_servers ADD COLUMN rotate INTEGER NOT NULL DEFAULT 0', "agents ADD COLUMN xray TEXT NOT NULL DEFAULT ''", "agents ADD COLUMN upgrade_kind TEXT NOT NULL DEFAULT ''"]) {
     await d.prepare('ALTER TABLE ' + col).run().catch((e) => {
       if (!/duplicate column/i.test(String(e && e.message))) throw e;
     });
@@ -328,11 +329,12 @@ async function agent(req, env, ctx, path) {
   // 只写有变化的内容，节省 D1 写入次数
   const old = new Map((await rows(d.prepare('SELECT name, nodes FROM user_nodes WHERE server_id = ?').bind(a.server_id))).map((x) => [x.name, x.nodes]));
   const now = Date.now();
+  const xray = /^v\d+\.\d+\.\d+$/.test(body.xray) ? body.xray : '';
   const up = body.upgrade && typeof body.upgrade === 'object' ? body.upgrade : {};
   const batch = [
     d
-      .prepare('UPDATE agents SET wake_url = ?, address = ?, reported = ?, conflicts = ?, version = ?, last_seen = ?, can_upgrade = ?, left_at = 0 WHERE server_id = ?')
-      .bind(wakeOk ? wake : '', address, JSON.stringify([...reported.keys()].sort()), JSON.stringify(conflicts.sort()), String(body.version || '').slice(0, 20), now, up.allowed === true ? 1 : 0, a.server_id),
+      .prepare('UPDATE agents SET wake_url = ?, address = ?, reported = ?, conflicts = ?, version = ?, xray = ?, last_seen = ?, can_upgrade = ?, left_at = 0 WHERE server_id = ?')
+      .bind(wakeOk ? wake : '', address, JSON.stringify([...reported.keys()].sort()), JSON.stringify(conflicts.sort()), String(body.version || '').slice(0, 20), xray, now, up.allowed === true ? 1 : 0, a.server_id),
   ];
   for (const [name, nodes] of reported) {
     if (old.get(name) !== nodes) batch.push(d.prepare('INSERT OR REPLACE INTO user_nodes (server_id, name, nodes, updated_at) VALUES (?, ?, ?, ?)').bind(a.server_id, name, nodes, now));
@@ -350,23 +352,27 @@ async function agent(req, env, ctx, path) {
     if (server) ctx.waitUntil(notify(env, cfg, '🟡 ' + label + ' 已退出统一管理\n在管理页面添加、停用和删除用户不再影响这台服务器'));
     return json({ ok: true });
   }
+  // 升级失败后在服务器上手动升好了，不再显示失败
+  if (a.upgrade_state === 'failed' && (a.upgrade_kind === 'xray' ? a.xray !== xray : a.version !== String(body.version || ''))) batch.push(d.prepare("UPDATE agents SET upgrade_state = '', upgrade_error = '' WHERE server_id = ?").bind(a.server_id));
   await d.batch(batch);
   if (server) {
     const version = String(body.version || '').slice(0, 20);
     const clash = conflicts.filter((n) => !JSON.parse(a.conflicts).includes(n));
     if (!a.last_seen || a.left_at) ctx.waitUntil(notify(env, cfg, '🟢 ' + label + ' 已接入统一管理' + (version ? '\neasyxray ' + version : '')));
     else if (a.version && version && a.version !== version) ctx.waitUntil(notify(env, cfg, '🔄 ' + label + ' 的 easyxray 已更新：' + a.version + ' → ' + version));
+    if (a.xray && xray && a.xray !== xray) ctx.waitUntil(notify(env, cfg, '🔄 ' + label + ' 的 Xray 已更换：' + a.xray + ' → ' + xray));
     if (clash.length) ctx.waitUntil(notify(env, cfg, '⚠️ ' + label + ' 上已有同名用户，没有添加：' + clash.join('、')));
   }
   const upgrade = await upgradeResult(env, ctx, d, cfg, a, up);
   // 告诉服务器哪个用户是共用账户（它的订阅令牌），让它也统计用量
   const shared = server && cfg.subs.length > 0 && (String(server.url || '').match(/\/s\/([0-9a-f]{32})\/json$/) || [])[1];
-  return json({ ok: true, users: (await wantedUsers(d, a.server_id)).map((n) => n + USER_DOMAIN), ...(shared && { shared }), ...(upgrade && { upgrade }) });
+  return json({ ok: true, users: (await wantedUsers(d, a.server_id)).map((n) => n + USER_DOMAIN), ...(shared && { shared }), ...(upgrade && { upgrade, ...(a.upgrade_kind === 'xray' && { upgradeKind: 'xray' }) }) });
 }
 
 // ---------- 升级 easyxray ----------
 //
 // 只告诉服务器「可以升级了」和一个编号，版本和下载地址由服务器自己决定（官方仓库的最新版本）。
+// agents.upgrade_kind：xray 为升级 Xray，空为升级 easyxray。只有会上报 Xray 版本的服务器（easyxray 1.2.1 起）认识它。
 // agents.upgrade_state：queued 排队，sent 已通知，failed 失败，stopped 因前一台失败而没有升级，空为没有。
 // 一次只升级一台，有一台失败就不再继续。
 
@@ -394,8 +400,8 @@ async function failUpgrade(d, cfg, serverId, error) {
     d.prepare("UPDATE agents SET upgrade_state = 'stopped' WHERE upgrade_state = 'queued'"),
   ]);
   const server = cfg.servers.find((s) => s.id === serverId);
-  const a = await d.prepare('SELECT wake_url, address FROM agents WHERE server_id = ?').bind(serverId).first();
-  return '⚠️ ' + (server ? serverLabel(server, agentHost(a)) : serverId) + ' 升级 easyxray 失败\n' + error + (waiting ? '\n后面 ' + waiting + ' 台没有升级' : '');
+  const a = await d.prepare('SELECT wake_url, address, upgrade_kind FROM agents WHERE server_id = ?').bind(serverId).first();
+  return '⚠️ ' + (server ? serverLabel(server, agentHost(a)) : serverId) + ' 升级 ' + (a.upgrade_kind === 'xray' ? 'Xray' : 'easyxray') + ' 失败\n' + error + (waiting ? '\n后面 ' + waiting + ' 台没有升级' : '');
 }
 
 // 没有正在升级的服务器时，从排队的里面取下一台，返回它的 id
@@ -442,6 +448,7 @@ async function checkLatest(env, force) {
   };
   await Promise.all([
     check('latest', RELEASES_URL, (res) => (res.headers.get('Location') || '').split('/tag/v')[1] || ''),
+    check('latestXray', XRAY_RELEASES_URL, (res) => (res.headers.get('Location') || '').split('/tag/v')[1] || ''),
     check('latestWorker', WORKER_VERSION_URL, async (res) => (res.ok ? (await res.text()).slice(0, 20).trim() : '')),
   ]);
 }
@@ -561,7 +568,7 @@ async function agentStates(d) {
   for (const a of await rows(d.prepare('SELECT * FROM agents'))) {
     const conflicts = JSON.parse(a.conflicts);
     const want = (wanted[a.server_id] || []).filter((n) => !conflicts.includes(n)).sort();
-    out[a.server_id] = { pending: !a.left_at && JSON.stringify(want) !== a.reported, left: a.left_at, stale: a.last_seen > 0 && !a.left_at && Date.now() - a.last_seen > STALE_MS, staleNotice: a.stale, reported: JSON.parse(a.reported), conflicts, lastSeen: a.last_seen, host: agentHost(a), noDomain: Boolean(a.address), version: a.version, joined: a.last_seen > 0 && !a.left_at, canUpgrade: Boolean(a.can_upgrade), upgrade: a.upgrade_state, upgradeError: a.upgrade_error };
+    out[a.server_id] = { pending: !a.left_at && JSON.stringify(want) !== a.reported, left: a.left_at, stale: a.last_seen > 0 && !a.left_at && Date.now() - a.last_seen > STALE_MS, staleNotice: a.stale, reported: JSON.parse(a.reported), conflicts, lastSeen: a.last_seen, host: agentHost(a), noDomain: Boolean(a.address), version: a.version, xray: a.xray, joined: a.last_seen > 0 && !a.left_at, canUpgrade: Boolean(a.can_upgrade), upgrade: a.upgrade_state, upgradeKind: a.upgrade_kind, upgradeError: a.upgrade_error };
   }
   return out;
 }
@@ -804,15 +811,17 @@ async function mutateUsers(env, ctx, cfg, action, b) {
       return later(servers);
     }
     case 'agent-upgrade': {
-      // 给了 id 时只升级这一台，否则是全部
-      const latest = await getSetting(env, 'latest');
+      // 给了 id 时只升级这一台，否则是全部。Xray 只能一台一台升级：能启动不代表每个协议都正常，要先试一台
+      const xray = b.kind === 'xray';
+      if (xray && !b.id) return { error: '请选择一台服务器' };
+      const latest = await getSetting(env, xray ? 'latestXray' : 'latest');
       const states = await agentStates(d);
       const ids = cfg.servers.map((s) => s.id).filter((id) => {
         const a = states[id];
-        return (!b.id || b.id === id) && a && a.joined && a.canUpgrade && latest && newer(latest.version, a.version) && !['queued', 'sent'].includes(a.upgrade);
+        return (!b.id || b.id === id) && a && a.joined && a.canUpgrade && latest && (xray ? a.xray && newer(latest.version, a.xray.slice(1)) : newer(latest.version, a.version)) && !['queued', 'sent'].includes(a.upgrade);
       });
       if (ids.length === 0) return { error: '没有需要升级的服务器' };
-      await d.batch([d.prepare("UPDATE agents SET upgrade_state = '' WHERE upgrade_state = 'stopped'"), ...ids.map((id) => d.prepare("UPDATE agents SET upgrade_state = 'queued', upgrade_error = '' WHERE server_id = ?").bind(id))]);
+      await d.batch([d.prepare("UPDATE agents SET upgrade_state = '' WHERE upgrade_state = 'stopped'"), ...ids.map((id) => d.prepare("UPDATE agents SET upgrade_state = 'queued', upgrade_kind = ?, upgrade_error = '' WHERE server_id = ?").bind(xray ? 'xray' : '', id))]);
       const next = await nextUpgrade(d, cfg);
       return later(next ? [next] : []);
     }
@@ -1163,6 +1172,7 @@ async function state(env, url) {
   const targets = await checkTargets(env);
   for (const [id, a] of Object.entries(agents)) {
     a.outdated = Boolean(all.latest && a.joined && newer(all.latest.version, a.version));
+    a.xrayOutdated = Boolean(all.latestXray && a.joined && a.xray && newer(all.latestXray.version, a.xray.slice(1)));
     a.countsShared = a.joined && !newer('1.0.1', a.version); // 1.0.1 起能统计共用账户
     a.protocols = targets[id] ? [...new Set(targets[id].nodes.map((n) => n.protocol))] : [];
   }
@@ -1177,7 +1187,7 @@ async function state(env, url) {
   const users = (await listUsers(d, cfg.tz)).map((u) => ({ ...u, usage: usage[u.id] || none }));
   return {
     tz: cfg.tz, tzName: tzName(cfg.tz), timezones: TIMEZONES.map((m) => [m, tzName(m)]), base: url.origin, protocols: PROTOCOLS, servers: cfg.servers, subs: cfg.subs, status, monitor: all.monitor || {}, users, agents,
-    sharedUsage: usage[SHARED] || none, notify: { ...cfg.notify, tokenSet: Boolean(env.TELEGRAM_BOT_TOKEN) }, latest: all.latest ? all.latest.version : '',
+    sharedUsage: usage[SHARED] || none, notify: { ...cfg.notify, tokenSet: Boolean(env.TELEGRAM_BOT_TOKEN) }, latest: all.latest ? all.latest.version : '', latestXray: all.latestXray ? all.latestXray.version : '',
     worker: WORKER_VERSION, workerLatest: all.latestWorker ? all.latestWorker.version : '', workerNew: Boolean(all.latestWorker && newer(all.latestWorker.version, WORKER_VERSION)),
   };
 }
@@ -2108,19 +2118,29 @@ const isNoDomain = (s) => Boolean(S.agents[s.id] && S.agents[s.id].noDomain);
 const serverChips = (s) => [isNoDomain(s) ? chip('无域名') : null, s.standby ? chip('应急') : null].filter(Boolean);
 
 // 可以从这里升级的服务器
-const canUpgrade = (s) => { const a = S.agents[s.id]; return Boolean(a && a.joined && a.outdated && a.canUpgrade && a.upgrade !== 'queued' && a.upgrade !== 'sent'); };
+const canUpgrade = (s, xray) => { const a = S.agents[s.id]; return Boolean(a && a.joined && (xray ? a.xrayOutdated : a.outdated) && a.canUpgrade && a.upgrade !== 'queued' && a.upgrade !== 'sent'); };
 
-function versionInfo(a) {
-  if (!a.version) return '未知';
-  const note = a.upgrade === 'sent' ? tag('warn', a.noDomain ? '下次同步时升级到 ' + S.latest + '，最多约 10 分钟' : '正在升级到 ' + S.latest)
-    : a.upgrade === 'queued' ? tag('warn', '等待升级')
-    : a.upgrade === 'failed' ? el('div', { class: 'err' }, '升级失败：' + a.upgradeError)
-    : a.upgrade === 'stopped' ? el('div', { class: 'hint' }, '前一台升级失败，没有升级这台')
-    : a.outdated ? tag('warn', '有新版本 ' + S.latest + (a.canUpgrade ? '' : '，这台服务器不允许从这里升级')) : null;
-  return [a.version + ' ', note];
+// xray 为 true 时是 Xray 的版本，否则是 easyxray 的
+function versionInfo(a, xray) {
+  const version = xray ? a.xray : a.version;
+  const latest = xray ? 'v' + S.latestXray : S.latest;
+  if (!version) return '未知';
+  const upgrade = (a.upgradeKind === 'xray') === Boolean(xray) ? a.upgrade : '';
+  const note = upgrade === 'sent' ? tag('warn', a.noDomain ? '下次同步时升级到 ' + latest + '，最多约 10 分钟' : '正在升级到 ' + latest)
+    : upgrade === 'queued' ? tag('warn', '等待升级')
+    : upgrade === 'failed' ? el('div', { class: 'err' }, '升级失败：' + a.upgradeError)
+    : upgrade === 'stopped' ? el('div', { class: 'hint' }, '前一台升级失败，没有升级这台')
+    : (xray ? a.xrayOutdated : a.outdated) ? tag('warn', '有新版本 ' + latest + (a.canUpgrade ? '' : '，这台服务器不允许从这里升级')) : null;
+  return [version + ' ', note];
+}
+function xrayDialog(s) {
+  dialog('升级「' + s.name + '」的 Xray？', [
+    el('p', {}, '从 ' + S.agents[s.id].xray + ' 升级到 v' + S.latestXray + '。服务器从 Xray 官方 GitHub 下载并校验，新版本无法启动时自动换回原来的版本。升级时连接会短暂中断。'),
+    el('p', {}, '个别协议不正常时不会自动换回。请先升级一台，确认客户端能用后再升级其他服务器。'),
+  ], '升级', () => then(call('agent-upgrade', { id: s.id, kind: 'xray' }), '已开始升级', true));
 }
 function upgradeDialog(s) {
-  const n = S.servers.filter(canUpgrade).length;
+  const n = S.servers.filter((x) => canUpgrade(x)).length;
   dialog(s ? '升级「' + s.name + '」？' : '升级 ' + n + ' 台服务器？', [
     el('p', {}, '升级到 easyxray ' + S.latest + '。服务器从 GitHub 下载并校验，失败时自动恢复原来的版本。升级时连接可能会短暂中断。'),
     s ? null : el('p', {}, '逐台升级，任意一台失败时停止。'),
@@ -2133,7 +2153,7 @@ function viewServers() {
   const allJoined = S.servers.every((s) => S.agents[s.id] && S.agents[s.id].joined);
   return [
     head('节点按这个顺序排列，mihomo 的「故障切换」优先使用前面的服务器。' + (S.servers.some((s) => s.standby) ? '应急服务器始终排在最后。' : ''), btn('全部刷新', () => { toast('正在刷新…'); act('server-refresh', {}, '已刷新').then((r) => r && watch(2)); }),
-      S.servers.some(canUpgrade) ? btn('全部升级', () => upgradeDialog(null)) : null, add),
+      S.servers.some((x) => canUpgrade(x)) ? btn('全部升级', () => upgradeDialog(null)) : null, add),
     el('div', { class: 'list' }, S.servers.map((s, i) => {
       const st = S.status[s.id];
       const mon = S.monitor[s.id];
@@ -2144,7 +2164,7 @@ function viewServers() {
         a.noDomain && !a.stale ? el('div', { class: 'hint' }, '无域名服务器每 10 分钟同步一次，' + (a.pending ? '改动最多约 10 分钟后生效' : '不能立即刷新')) : null,
         a.stale ? el('div', { class: 'err' }, '请在服务器上运行 ezx doctor 查看原因') : null,
         a.conflicts.length ? el('div', { class: 'err' }, '服务器上已有同名用户，没有添加：' + a.conflicts.join('、')) : null];
-      return item(s.id, s.name, serverChips(s), [host, ...(joined ? [a.reported.length + ' 个用户', a.version && a.version + (a.outdated ? '（可升级）' : '')] : [a && a.left ? '已退出' : '未接入'])].filter(Boolean).join(' · '), tag(...serverState(s)),
+      return item(s.id, s.name, serverChips(s), [host, ...(joined ? [a.reported.length + ' 个用户', a.version && a.version + (a.outdated ? '（可升级）' : ''), a.xray && 'Xray ' + a.xray.slice(1) + (a.xrayOutdated ? '（可升级）' : '')] : [a && a.left ? '已退出' : '未接入'])].filter(Boolean).join(' · '), tag(...serverState(s)),
         // 有服务器没接入时，其他行也留出按钮的位置，保持对齐
         !allJoined ? (joined ? ' ' : btn('接入', () => joinDialog(s))) : null,
         () => [
@@ -2154,10 +2174,12 @@ function viewServers() {
             joined && a.protocols.length ? ['协议', protoText(a.protocols)] : null,
             s.standby ? ['应急', '不受用户的协议限制，列出全部节点。不参与 mihomo 的「自动选择」，在「故障切换」中最后使用'] : null,
             joined ? ['easyxray', versionInfo(a)] : null,
+            joined && a.xray ? ['Xray', versionInfo(a, true)] : null,
             st ? ['共用节点', [st.ok ? null : el('div', { class: 'err' }, '拉取失败：' + st.error), st.nodes + ' 个，' + ago(st.fetchedAt) + '更新']] : null,
           ]),
           el('div', { class: 'btns' },
             canUpgrade(s) ? btn('升级', () => upgradeDialog(s), 'main') : null,
+            canUpgrade(s, true) ? btn('升级 Xray', () => xrayDialog(s)) : null,
             btn('修改', () => serverDialog(s)),
             (joined && !a.noDomain) || st ? btn('刷新', () => act('server-refresh', { id: s.id }, '已刷新').then((r) => r && joined && watch(2))) : null,
             i > 0 ? btn('上移', () => act('server-up', { id: s.id }, '已上移')) : null,

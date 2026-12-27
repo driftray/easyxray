@@ -6,7 +6,7 @@
 #   同步：上报由 Worker 管理的用户和他们的节点，取回应有的名单，不一致时增删，再上报一次
 #   用量：每次同步和停止 Xray 之前（包括服务器重启、证书续期）读取统计，累加到 usage.json，上报累计值，由 Worker 算出每天的用量
 #   升级：在管理页面点「升级」后，同步时会收到一个编号，随后运行 ezx update 并上报结果。
-#         Worker 只能让它升级到官方仓库的最新版本，不能指定版本、下载地址或命令；可以用 ezx worker upgrade off 关闭
+#         Worker 只能让它把 easyxray 或 Xray 升级到官方仓库的最新版本，不能指定版本、下载地址或命令；可以用 ezx worker upgrade off 关闭
 #   共用账户：早期版本的共用订阅用的是本机的一个普通用户，Worker 用它的订阅令牌指明是哪一个，只多统计它的用量
 #   只增删带 managed 标记的用户，本机自己建的用户不动。名单为空、本机也没有用户时，用一个临时用户占位。状态在 .worker（url、key、wakeToken、upgrade、shared）
 
@@ -206,51 +206,64 @@ worker_usage_prune() {
 
 worker_upgrade_allowed() { jq -e '.worker.upgrade != false' "${EZ_STATE}" >/dev/null; }
 
-# 记录最近一次由管理页面发起的升级：编号、状态（running、done、failed）、失败原因
+# 记录最近一次由管理页面发起的升级：编号、状态（running、done、failed）、失败原因、升级的是什么（xray，空为 easyxray）
 worker_upgrade_save() {
-    (umask 077 && jq -nc --arg id "$1" --arg s "$2" --arg e "${3:-}" '{id: $id, state: $s, error: $e[0:200]}' >"${EZ_UPGRADE}.new") &&
+    (umask 077 && jq -nc --arg id "$1" --arg s "$2" --arg e "${3:-}" --arg k "${4:-}" '{id: $id, state: $s, error: $e[0:200], kind: $k}' >"${EZ_UPGRADE}.new") &&
         mv -f "${EZ_UPGRADE}.new" "${EZ_UPGRADE}"
 }
 
 # 上报的内容：{allowed, id, state, error}。记录是正在升级、实际已经没有在运行时（例如中途重启了服务器），算作失败
 worker_upgrade_report() {
-    local allowed=false
+    local allowed=false kind
     worker_upgrade_allowed && allowed=true
     if ! no_system && jq -e '.state == "running"' "${EZ_UPGRADE}" >/dev/null 2>&1 && ! systemctl is-active --quiet easyxray-upgrade; then
-        worker_upgrade_save "$(jq -r .id "${EZ_UPGRADE}")" failed "升级中断，请在服务器上运行 ezx update"
+        kind=$(jq -r '.kind // ""' "${EZ_UPGRADE}")
+        worker_upgrade_save "$(jq -r .id "${EZ_UPGRADE}")" failed "升级中断，请在服务器上运行 $([[ "${kind}" == xray ]] && printf 'ezx xray use' || printf 'ezx update')" "${kind}"
     fi
     jq -c --argjson a "${allowed}" '. + {allowed: $a}' "${EZ_UPGRADE}" 2>/dev/null || printf '{"allowed":%s}' "${allowed}"
 }
 
 # 收到新的编号后开始升级。放在单独的服务里运行，升级过程中会重新生成配置，不能依附于同步服务
 worker_upgrade_start() {
-    local id=$1
+    local id=$1 kind=${2:-}
+    [[ "${kind}" == xray ]] || kind=''
     [[ "${id}" =~ ^[0-9a-f]{16}$ ]] || return 0
     worker_upgrade_allowed || return 0
     [[ "$(jq -r .id "${EZ_UPGRADE}" 2>/dev/null)" == "${id}" ]] && return 0
     if no_system; then
         # 测试时只有明确要求才升级，避免替换源码目录
         [[ -n "${EZ_TEST_UPGRADE:-}" ]] || return 0
-        worker_upgrade_save "${id}" running
+        worker_upgrade_save "${id}" running '' "${kind}"
         "${EZ_HOME}/easyxray" worker upgrade-run
         return 0
     fi
-    worker_upgrade_save "${id}" running
+    worker_upgrade_save "${id}" running '' "${kind}"
     systemd-run --quiet --no-block --collect --unit=easyxray-upgrade --description='easyxray 升级' "${EZ_HOME}/easyxray" worker upgrade-run ||
-        worker_upgrade_save "${id}" failed "无法启动升级任务"
+        worker_upgrade_save "${id}" failed "无法启动升级任务" "${kind}"
+}
+
+# Xray 只升到更新的正式版；已经是最新或者更新（例如手动换过）时不动
+worker_upgrade_xray() {
+    local latest
+    latest=$(xray_latest_version)
+    [[ -n "${latest}" ]] || die "无法获取 Xray 最新版本，请检查服务器能否访问 github.com"
+    version_newer "${latest#v}" "$(xray_installed_version | tr -d v)" || return 0
+    cmd_xray use "${latest}" -y
 }
 
 # 升级到最新版本，再用升级后的程序上报结果
 worker_upgrade_run() {
-    local id log
+    local id log kind run=ez_update
     jq -e '.state == "running"' "${EZ_UPGRADE}" >/dev/null 2>&1 || die "没有需要执行的升级"
     id=$(jq -r .id "${EZ_UPGRADE}")
+    kind=$(jq -r '.kind // ""' "${EZ_UPGRADE}")
+    [[ "${kind}" == xray ]] && run=worker_upgrade_xray
     log=$(mktemp)
-    if (ez_update) 2> >(tee "${log}" >&2); then
-        worker_upgrade_save "${id}" "done"
+    if ("${run}") 2> >(tee "${log}" >&2); then
+        worker_upgrade_save "${id}" "done" '' "${kind}"
     else
         sleep 0.2 # 等 tee 写完
-        worker_upgrade_save "${id}" failed "$(sed $'s/\e\\[[0-9;]*m//g' "${log}" | grep . | tail -1)"
+        worker_upgrade_save "${id}" failed "$(sed $'s/\e\\[[0-9;]*m//g' "${log}" | grep . | tail -1)" "${kind}"
     fi
     rm -f "${log}"
     "${EZ_HOME}/easyxray" worker sync
@@ -298,9 +311,9 @@ worker_report() {
             [[ -f "${EZ_SUB}/${token}.json" ]] || continue
             jq -c --arg e "${email}" '{email: $e, nodes: .nodes}' "${EZ_SUB}/${token}.json"
         done < <(jq -r '.users[] | select(.managed) | [.email, .subToken] | @tsv' "${EZ_STATE}")
-    } | jq -sc --arg v "${EZ_VERSION}" --arg wake "$(worker_wake_url)" --arg address "$(no_domain && state_get .address)" --argjson c "${conflicts}" \
+    } | jq -sc --arg v "${EZ_VERSION}" --arg xray "$(xray_installed_version)" --arg wake "$(worker_wake_url)" --arg address "$(no_domain && state_get .address)" --argjson c "${conflicts}" \
         --argjson usage "$(jq -c .total "${EZ_USAGE}" 2>/dev/null || printf '{}')" --argjson up "$(worker_upgrade_report)" --arg shared "${shared}" \
-        '{version: $v, wake: $wake, address: $address, users: ., conflicts: $c, usage: ($usage | del(.[$shared])), upgrade: $up}
+        '{version: $v, xray: $xray, wake: $wake, address: $address, users: ., conflicts: $c, usage: ($usage | del(.[$shared])), upgrade: $up}
          + (if $usage[$shared] then {shared: $usage[$shared]} else {} end)'
 }
 
@@ -347,6 +360,7 @@ worker_sync_once() {
             rm -f "${body}"
             worker_shared_set "$(jq -r '.shared // "" | strings' <<<"${resp}")"
             EZ_UPGRADE_ID=$(jq -r '.upgrade // "" | strings' <<<"${resp}")
+            EZ_UPGRADE_KIND=$(jq -r '.upgradeKind // "" | strings' <<<"${resp}")
             return 0
         fi
         EZ_WORKER_SYNCING=1 apply_change worker_users_state "${want}" || { rm -f "${body}"; return 1; }
@@ -359,7 +373,7 @@ worker_sync_once() {
 
 # 同步时又收到新的唤醒（日志变长了）就再来一轮
 worker_sync() {
-    local log="${EZ_WAKE}/wake.log" before error EZ_UPGRADE_ID=''
+    local log="${EZ_WAKE}/wake.log" before error EZ_UPGRADE_ID='' EZ_UPGRADE_KIND=''
     ez_lock
     worker_joined || die "还没有接入 Worker"
     [[ -f "${log}" ]] && (($(wc -c <"${log}") > 65536)) && : >"${log}"
@@ -376,7 +390,7 @@ worker_sync() {
     done
     rm -f "${error}"
     worker_status_save ''
-    [[ -z "${EZ_UPGRADE_ID}" ]] || worker_upgrade_start "${EZ_UPGRADE_ID}"
+    [[ -z "${EZ_UPGRADE_ID}" ]] || worker_upgrade_start "${EZ_UPGRADE_ID}" "${EZ_UPGRADE_KIND}"
 }
 
 # ---------- 接入与退出 ----------

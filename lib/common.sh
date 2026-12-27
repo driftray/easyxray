@@ -15,13 +15,14 @@ EZ_TLS=${EZ_ETC}/tls
 EZ_SUB=${EZ_ETC}/subscribe
 EZ_WWW=${EZ_ETC}/www
 EZ_LOG=${EZ_ETC}/log
+EZ_LOGROTATE_DROPIN=/etc/systemd/system/logrotate.service.d/easyxray.conf
 EZ_SNAPSHOTS=${EZ_ETC}/snapshots
 EZ_XRAY_BIN=${EZ_XRAY_BIN:-${EZ_HOME}/bin/xray}
 EZ_NGINX_CONF=${EZ_ROOT}/etc/nginx/conf.d/easyxray.conf
 EZ_USER=easyxray
 
 # easyxray 自身的版本
-EZ_VERSION=1.2.0
+EZ_VERSION=1.2.1
 # 发布地址：更新时从这个仓库的 GitHub Release 下载
 EZ_REPO=driftray/easyxray
 

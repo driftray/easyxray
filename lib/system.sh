@@ -336,6 +336,11 @@ ${EZ_LOG}/*.log {
     copytruncate
 }
 EOF
+    # 系统的 logrotate 服务不能写 /etc，只放开日志目录；已经设置过时不用重新加载
+    [[ -f "${EZ_LOGROTATE_DROPIN}" ]] && return 0
+    mkdir -p "${EZ_LOGROTATE_DROPIN%/*}"
+    printf '[Service]\nReadWritePaths=-%s\n' "${EZ_LOG}" >"${EZ_LOGROTATE_DROPIN}"
+    systemctl daemon-reload
 }
 
 # ---------- 防火墙：按需要的端口同步，规则带 easyxray 标记，多余的自动删除 ----------
