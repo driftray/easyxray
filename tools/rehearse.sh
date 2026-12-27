@@ -25,7 +25,7 @@ scp -q "${ssh_opts[@]}" "${tmp}/easyxray.tar.gz" "${tmp}/easyxray.tar.gz.sha256"
 ssh "${ssh_opts[@]}" "${host}" bash -s -- "${remote}" "${version}" <<'EOF'
 set -uo pipefail
 remote=$1 version=$2
-echo "演练前：$(ezx version | head -1)"
+echo "演练前：$(ezx help | head -1)"
 if ! EZ_RELEASE_BASE="file://${remote}" ezx update "${version}"; then
     rm -rf "${remote}"
     echo "演练失败：ezx update 没有成功" >&2
