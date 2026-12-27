@@ -1,6 +1,6 @@
 # 网页管理与合并订阅（Cloudflare Worker）
 
-通过管理页面集中管理一台或多台 easyxray 服务器，支持用量看板、用户管理、到期日、Telegram 通知、在线升级和多服务器合并订阅。
+通过管理页面集中管理一台或多台 easyxray 服务器，支持用量看板、用户管理、到期日、Telegram 通知、在线升级 easyxray 和 Xray，以及多服务器合并订阅。
 
 - 管理页面：`https://你的域名/admin`
 - 订阅地址：`https://你的域名/s/令牌`（通用订阅）和 `https://你的域名/s/令牌/mihomo`（mihomo 订阅）。每个用户有独立的订阅地址，可以分别限定协议和服务器
@@ -78,7 +78,7 @@ ezx worker join https://sub.example.com 密钥
 ![服务器](../../docs/images/worker-servers.png)
 
 - 服务器修改协议、端口或密钥后自动上报新节点，客户端更新订阅即可。
-- 服务器详情中显示 easyxray 和 Xray 的版本（Xray 版本需要 easyxray 1.2.1 或更新版本）。
+- 服务器列表和详情中显示 easyxray 和 Xray 的版本（Xray 版本需要 easyxray 1.2.1 或更新版本）。
 - 有变化时 Worker 通过服务器的 443 端口通知它来同步，不需要开放新端口；没有收到通知时，每 5 分钟重新通知，服务器每 10 分钟也会主动检查一次。
 - Worker 无法访问时，服务器上已有的用户照常使用。
 - 用安装命令接入的服务器没有本机用户。名单为空时用一个临时用户占位，有用户后自动删除。
@@ -119,7 +119,7 @@ ezx worker upgrade off     # 重新允许：ezx worker upgrade on
 
 ### 升级 Xray
 
-需要 easyxray 1.2.1 或更新版本。有新的 Xray 正式版时，服务器详情中显示「升级 Xray」。
+需要 easyxray 1.2.1 或更新版本。有新的 Xray 正式版时，服务器列表中显示「可升级」，详情中显示「升级 Xray」。
 
 - 只能升级到官方最新正式版，不能指定版本，也不能降级。服务器从 Xray 官方 GitHub 下载并校验 SHA256，和运行 `ezx xray use` 相同。
 - 新版本无法使用现有配置或没有正常启动时，自动换回原来的版本并显示原因。
@@ -138,7 +138,7 @@ ezx worker upgrade off     # 重新允许：ezx worker upgrade on
 |---|---|
 | 服务器状态 | 掉线、同步中断和恢复 |
 | 服务器变动 | 接入、退出（需要 easyxray 1.1.1 或更新版本）、从管理页面删除 |
-| 版本 | easyxray 已更新、从管理页面升级失败、easyxray 或管理页面有新版本 |
+| 版本 | easyxray 已更新、Xray 版本已更换、从管理页面升级失败、easyxray 或管理页面有新版本 |
 | 用户 | 到期前 3 天、到期、服务器上已有同名用户 |
 
 设置方法：
