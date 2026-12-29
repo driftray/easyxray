@@ -31,6 +31,8 @@ routing_json() {
         {
             domainStrategy: (if any($rules[]; (.ips // []) | length > 0) then "IPIfNonMatch" else "AsIs" end),
             rules: (
+                # 检查 WARP 的本机入口固定走 WARP，不受其他规则影响
+                (if .outbounds["warp-ipv4"].autoRecover == true then [{type: "field", inboundTag: ["warp-check"], outboundTag: "warp-ipv4"}] else [] end) +
                 # BT 屏蔽默认开启，只有设置为 false 时关闭。只能识别未加密的 BT
                 (if .routing.blockBT != false then [{type: "field", protocol: ["bittorrent"], outboundTag: "block"}] else [] end) +
                 (if .routing.blockQUIC then [{type: "field", network: "udp", port: "443", outboundTag: "block"}] else [] end) +
@@ -60,6 +62,7 @@ xray_config_json() {
         inbound=$(proto_call "${p}" inbound) || die "生成 ${p} 的入站配置失败"
         inbounds=$(jq -c --argjson i "${inbound}" '. + [$i]' <<<"${inbounds}")
     done < <(enabled_protocols)
+    inbounds=$(jq -c --argjson i "$(warp_check_inbound)" '. + $i' <<<"${inbounds}")
     jq -n --argjson log "$(log_json)" --argjson inbounds "${inbounds}" \
         --argjson outbounds "$(outbounds_json)" --argjson routing "$(routing_json)" \
         --argjson api "$(worker_api_json)" \

@@ -392,6 +392,7 @@ XHTTP-TLS 开启后，选择它可以增加 CloudFront 节点（上行直连，�
 │ WARP
 │ 1  关闭 WARP           2  优先 IPv6：开
 │ 3  添加 WARP 规则      4  删除 WARP 规则
+│ 8  自动恢复：关
 │ 直连与屏蔽
 │ 5  直连 / 屏蔽规则
 │ 6  QUIC 屏蔽：开       7  BT 屏蔽：开
@@ -400,13 +401,14 @@ XHTTP-TLS 开启后，选择它可以增加 CloudFront 节点（上行直连，�
 
 | 选项 | 说明 |
 |---|---|
-| 1 开启 / 关闭 WARP | 开启时注册一个免费的 WARP 设备（不需要 Cloudflare 账号），并默认将 `geosite:cn`、`geoip:cn` 分流到 WARP。关闭时删除 WARP 出口和所有 WARP 规则，需要确认。没有开启时不显示 2-4 |
+| 1 开启 / 关闭 WARP | 开启时注册一个免费的 WARP 设备（不需要 Cloudflare 账号），并默认将 `geosite:cn`、`geoip:cn` 分流到 WARP。关闭时删除 WARP 出口和所有 WARP 规则，需要确认。没有开启时不显示 2-4 和 8 |
 | 2 优先 IPv6 | 开启时经 WARP 的网站优先用 IPv6 访问，IPv6 连不上或网站没有 IPv6 时用 IPv4。新开启的 WARP 默认打开；以前开启的 WARP 保持只用 IPv4，可在这里打开 |
 | 3 添加 WARP 规则 | 输入规则，多个用逗号分隔，写法见下表 |
 | 4 删除 WARP 规则 | 输入列表中的编号，可以一次删除多条，例如 `1,3` |
 | 5 直连 / 屏蔽规则 | 添加或删除走直连、或直接屏蔽的规则，写法相同 |
 | 6 QUIC 屏蔽 | 阻止经过代理访问目标 UDP 443，让使用 HTTP/3 的网站和应用改走 TCP，默认开启。对所有协议和用户生效，不影响客户端连接 Hysteria2 节点 |
 | 7 BT 屏蔽 | 默认开启，屏蔽 BT 下载。只能识别未加密的 BT 流量 |
+| 8 自动恢复 | 默认关闭。打开后每 10 分钟检查一次 WARP 是否连通，连续 3 次不通、而服务器自己可以上网时，自动重启 Xray，所有连接会短暂中断；24 小时内最多重启 3 次。检查记录用 `journalctl -u easyxray-warp` 查看 |
 
 规则按「屏蔽 → 直连 → WARP」的顺序匹配，与添加的先后无关：同一个网站同时匹配多条规则时，前面的生效。例如 `geosite:cn` 走 WARP 时，可以添加直连规则 `example.cn`，让它不走 WARP。给 WARP 的域名规则开例外时请写域名，写 IP 段不起作用。
 
@@ -427,7 +429,7 @@ XHTTP-TLS 开启后，选择它可以增加 CloudFront 节点（上行直连，�
 - 各协议端口是否由 Xray 监听
 - BBR、MPTCP、系统防火墙
 - 证书剩余天数、日志级别和日志占用空间
-- WARP 和 QUIC 屏蔽状态
+- WARP 和 QUIC 屏蔽状态，打开自动恢复时检查 WARP 是否连通
 - Xray 配置与状态文件是否一致
 
 | 选项 | 说明 |
@@ -510,6 +512,7 @@ ezx sub alice@example.com
 ezx warp setup                        # 开启 WARP
 ezx warp remove
 ezx warp ipv6 on                      # WARP 优先 IPv6，不通时用 IPv4（off 为只用 IPv4）
+ezx warp recover on                   # WARP 连续不通时自动重启 Xray（默认关闭）
 ezx route list
 ezx route add warp-ipv4 anthropic,openai,example.com
 ezx route add direct example.org
@@ -575,6 +578,7 @@ ezx uninstall --purge                 # 完全卸载
 | `/etc/systemd/system/easyxray.service` | Xray 服务 |
 | `/etc/systemd/system/easyxray-geo.timer` | geo 数据每周自动更新 |
 | `/etc/systemd/system/easyxray-worker.*` | 与 Worker 同步用户和用量（接入后才有） |
+| `/etc/systemd/system/easyxray-warp.*` | 检查 WARP（打开自动恢复后才有） |
 | `/etc/systemd/system/easyxray-hop.service` | Hysteria2 端口跳跃的转发规则 |
 | `/etc/sysctl.d/99-easyxray.conf` | 内核参数：BBR、关闭 MPTCP |
 | `/root/easyxray-backup-*.tar.gz` | 导出的备份文件 |

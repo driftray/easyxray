@@ -99,6 +99,7 @@ check "域名规则规范为 domain:" cfg '.routing.rules[] | select(.domain) | 
 check "有 IP 规则时 IPIfNonMatch" cfg '.routing.domainStrategy == "IPIfNonMatch"'
 check "未配置 WARP 时拒绝 warp-ipv4 规则" bash -c "! bash ${HERE}/easyxray route add warp-ipv4 geosite:anthropic"
 check "未配置 WARP 时拒绝 warp ipv6" bash -c "! bash ${HERE}/easyxray warp ipv6 on"
+check "未配置 WARP 时拒绝 warp recover" bash -c "! bash ${HERE}/easyxray warp recover on"
 # 模拟老版本开启的 WARP（没有 preferIPv6 字段），不联网注册
 SF="${R}/etc/easyxray/state.json"
 jq '.outbounds["warp-ipv4"] = {type: "warp", privateKey: "aGVsbG9oZWxsb2hlbGxvaGVsbG9oZWxsb2hlbGxvMDA=", peerPublicKey: "bmXOC+F1FxEMF9dyiK2H5/1SUtzH0JuVo51h2wPfgyo=",
@@ -122,8 +123,42 @@ x route add block block.example.cn >/dev/null 2>&1
 check "规则顺序固定为屏蔽、直连、WARP，与添加顺序无关" cfg '[.routing.rules[] | select(.domain or .ip) | .outboundTag] == ["block", "direct", "warp-ipv4", "warp-ipv4"]'
 check "route list 按生效顺序显示" bash -c "bash ${HERE}/easyxray route list | grep -E '^(block|direct|warp-ipv4):' | xargs | grep -qx 'block: direct: warp-ipv4:'"
 mv "${SF}.rules" "${SF}"
+x apply >/dev/null 2>&1
+check "自动恢复默认关闭：没有检查入口" cfg '([.inbounds[] | select(.tag == "warp-check")] | length == 0) and ([.routing.rules[] | select(.inboundTag)] | length == 0)'
+EZ_TEST_WARP=down x warp check >/dev/null 2>&1
+check "自动恢复关闭时不检查" bash -c "[[ ! -e ${R}/etc/easyxray/warp-status.json ]]"
+printf '4\n8\n\n0\n' | x menu >/dev/null 2>&1
+check "菜单打开自动恢复" jq -e '.outbounds["warp-ipv4"].autoRecover == true' "${SF}"
+check "打开自动恢复后配置有效" xray_ok
+check "打开后有只监听本机的检查入口，固定走 WARP" cfg '(.inbounds[] | select(.tag == "warp-check") | .listen == "127.0.0.1" and .port == 31310 and .settings.address == "www.cloudflare.com") and (.routing.rules[0] | .inboundTag == ["warp-check"] and .outboundTag == "warp-ipv4")'
+WS="${R}/etc/easyxray/warp-status.json"
+warp_check_with() { EZ_TEST_WARP=$1 bash "${HERE}/easyxray" warp check >/dev/null 2>&1; }
+warp_is() { jq -e --argjson f "$1" --argjson n "$2" '.fails == $f and (.restarts | length) == $n' "${WS}"; }
+warp_check_with ok
+check "WARP 正常时不写状态" bash -c "[[ ! -e ${WS} ]]"
+warp_check_with down; warp_check_with offline
+check "服务器自己不能上网时不计数" warp_is 1 0
+warp_check_with down; warp_check_with ok
+check "恢复后重新计数" warp_is 0 0
+warp_check_with down; warp_check_with down
+check "连续 2 次不通时不重启" warp_is 2 0
+warp_check_with down
+check "连续 3 次不通时重启，并重新计数" warp_is 0 1
+for _ in 1 2 3 4 5 6 7; do warp_check_with down; done
+check "一直不通时，24 小时内最多重启 3 次" bash -c "jq -e '.restarts | length == 3' ${WS} && ! EZ_TEST_WARP=down bash ${HERE}/easyxray warp check 2>&1 | grep -q '重启 Xray$'"
+jq '.restarts |= map(. - 90000) | .fails = 2' "${WS}" >"${WS}.tmp" && mv "${WS}.tmp" "${WS}"
+warp_check_with down
+check "超过 24 小时后可以再次重启，旧记录清除" warp_is 0 1
+echo broken >"${WS}"
+warp_check_with down
+check "状态文件损坏时重新开始" warp_is 1 0
+rm -f "${WS}"
+x warp recover off >/dev/null 2>&1
+check "关闭自动恢复后没有检查入口" cfg '[.inbounds[] | select(.tag == "warp-check")] | length == 0'
+x warp recover on >/dev/null 2>&1
 jq 'del(.outbounds["warp-ipv4"])' "${SF}" >"${SF}.tmp" && mv "${SF}.tmp" "${SF}"
 x apply >/dev/null 2>&1
+check "关闭 WARP 后没有检查入口" cfg '([.inbounds[] | select(.tag == "warp-check")] | length == 0) and ([.routing.rules[] | select(.inboundTag)] | length == 0)'
 check "无法识别的规则被拒绝" bash -c "! bash ${HERE}/easyxray route add direct 'not a domain'"
 x route add direct "anthropic,OpenAI" >/dev/null 2>&1
 check "不带前缀的名称识别为 geosite" cfg '.routing.rules[] | select(.domain) | .domain | (index("geosite:anthropic") and index("geosite:openai"))'

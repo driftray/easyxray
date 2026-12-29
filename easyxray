@@ -41,6 +41,7 @@ usage() {
     help_line "route list | add | del | quic | bt" "分流规则和屏蔽，见 ezx help route"
     help_line "warp setup | remove" "开启或关闭 WARP 出口"
     help_line "warp ipv6 on|off" "WARP 是否优先 IPv6"
+    help_line "warp recover on|off" "WARP 连续不通时是否自动重启 Xray"
     help_line "geo update | auto on|off" "更新分流数据 / 每周自动更新"
     help_group "维护"
     help_line "backup [文件]" "备份用户、密钥和设置，默认保存到 /root"
@@ -657,6 +658,7 @@ cmd_warp() {
         [[ -n "$(state_get '.outbounds["warp-ipv4"].privateKey')" ]] && die "WARP 已经配置过了"
         apply_change warp_enable_state && ok "WARP 已开启，默认分流：${EZ_WARP_DEFAULT_RULES//,/、}"
         ;;
+    check) require_root; warp_check ;; # 由定时任务运行
     remove) apply_change warp_remove_state warp-ipv4 && ok "已删除 WARP 出口和相关分流规则" ;;
     ipv6)
         [[ -n "$(state_get '.outbounds["warp-ipv4"].privateKey')" ]] || die "请先开启 WARP（easyxray warp setup）"
@@ -666,7 +668,15 @@ cmd_warp() {
         *) die "用法：easyxray warp ipv6 on|off" ;;
         esac
         ;;
-    *) die "用法：easyxray warp setup | remove | ipv6 on|off" ;;
+    recover)
+        [[ -n "$(state_get '.outbounds["warp-ipv4"].privateKey')" ]] || die "请先开启 WARP（easyxray warp setup）"
+        case "${2:-}" in
+        on) apply_change warp_recover_state on && ok "WARP 自动恢复已打开：每 10 分钟检查一次，连续 ${EZ_WARP_MAX_FAILS} 次不通时重启 Xray" ;;
+        off) apply_change warp_recover_state off && ok "WARP 自动恢复已关闭" ;;
+        *) die "用法：easyxray warp recover on|off" ;;
+        esac
+        ;;
+    *) die "用法：easyxray warp setup | remove | ipv6 on|off | recover on|off" ;;
     esac
 }
 
@@ -831,6 +841,7 @@ remove_system_files() {
     remove_firewall_rules
     geo_auto_off
     worker_units off
+    warp_units off
 }
 
 # 两种卸载：
@@ -1444,6 +1455,7 @@ menu_routing() {
     if [[ "${warp}" == on ]]; then
         ui_menu 1 "关闭 WARP" 2 "优先 IPv6：$(warp_prefers_ipv6 && echo 开 || echo 关)"
         ui_menu 3 "添加 WARP 规则" 4 "删除 WARP 规则"
+        ui_menu 8 "自动恢复：$(warp_recover_on && echo 开 || echo 关)" "" ""
     else
         ui_menu 1 "开启 WARP" "" ""
     fi
@@ -1456,8 +1468,8 @@ menu_routing() {
     ui_row "${C_DIM}QUIC 屏蔽：阻止经过代理访问目标 UDP 443，使用 HTTP/3 的网站改走 TCP，分流更准确。不影响客户端连接 Hysteria2 节点${C_RESET}"
     ui_bottom
     choice=$(ui_ask "请选择：")
-    # WARP 没开启时不显示 2-4
-    [[ "${warp}" == off && "${choice}" =~ ^[2-4]$ ]] && { warn "请先开启 WARP"; ui_pause; return 0; }
+    # WARP 没开启时不显示 2-4 和 8
+    [[ "${warp}" == off && "${choice}" =~ ^[2-48]$ ]] && { warn "请先开启 WARP"; ui_pause; return 0; }
     case "${choice}" in
     1)
         if [[ "${warp}" == on ]]; then
@@ -1479,6 +1491,7 @@ menu_routing() {
     5) menu_other_rules; return 0 ;;
     6) if [[ "${quic}" == on ]]; then (cmd_route quic allow); else (cmd_route quic block); fi ;;
     7) if [[ "${bt}" == on ]]; then (cmd_route bt allow); else (cmd_route bt block); fi ;;
+    8) if warp_recover_on; then (cmd_warp recover off); else (cmd_warp recover on); fi ;;
     *) return 0 ;;
     esac
     ui_pause
