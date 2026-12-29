@@ -510,15 +510,15 @@ ezx sub alice@example.com
 
 # 分流
 ezx warp setup                        # 开启 WARP
-ezx warp remove
-ezx warp ipv6 on                      # WARP 优先 IPv6，不通时用 IPv4（off 为只用 IPv4）
+ezx warp remove                       # 关闭 WARP，同时删除 WARP 规则
+ezx warp ipv6 on                      # WARP 优先 IPv6，不通时用 IPv4（off 为只用 IPv4），规则不变
 ezx warp endpoint                     # WARP 不通时重新选择地址
 ezx route list
-ezx route add warp-ipv4 anthropic,openai,example.com
-ezx route add direct example.org
-ezx route add block ads.example.com
-ezx route del warp-ipv4 openai        # 删除指定规则
-ezx route del warp-ipv4               # 删除该出口的全部规则
+ezx route add warp anthropic,openai,example.com   # 这些网站走 WARP
+ezx route add direct example.org      # 从服务器直连
+ezx route add block ads.example.com   # 屏蔽
+ezx route del warp openai             # 删除指定规则
+ezx route del warp                    # 删除 WARP 的全部规则，WARP 仍然开启
 ezx route quic block                  # 开启 QUIC 屏蔽
 ezx route quic allow                  # 关闭 QUIC 屏蔽
 ezx route bt allow                    # 关闭 BT 屏蔽（block 为开启）
@@ -527,8 +527,8 @@ ezx route bt allow                    # 关闭 BT 屏蔽（block 为开启）
 ezx doctor                            # 诊断
 ezx apply                             # 根据状态文件重新生成配置
 ezx rollback                          # 恢复上一份配置
-ezx backup                            # 导出备份
-ezx rekey                             # 重新生成所有协议的密钥
+ezx backup                            # 导出备份，恢复用 ezx install --restore 备份文件
+ezx rekey                             # 重新生成所有协议的密钥，之后需要在客户端中更新订阅
 ezx geo update                        # 更新 geo 数据
 ezx geo auto off                      # 关闭 geo 数据自动更新（on 为开启）
 ezx mptcp on                          # 开启系统的 MPTCP（默认关闭，off 为关闭）
@@ -545,7 +545,7 @@ ezx uninstall --purge                 # 完全卸载
 ```
 
 - 协议名称：`reality-vision`、`hysteria2`、`xhttp-tls`、`reality-xhttp`、`vless-tls-vision`
-- 出口名称：`direct`（直连）、`block`（屏蔽）、`warp-ipv4`（WARP）
+- 出口名称：`direct`（直连）、`block`（屏蔽）、`warp`（WARP，1.2.3 及更早的版本写 `warp-ipv4`，新版本两种都可以）
 
 ## 工作原理
 

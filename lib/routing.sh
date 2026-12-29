@@ -43,10 +43,20 @@ outbound_exists() {
     [[ -n "$(jq -r --arg o "$1" '.outbounds[$o] // empty' "${EZ_STATE}")" ]]
 }
 
+# 命令里的出口名称转成内部名称：WARP 出口在状态和配置里叫 warp-ipv4（与是否优先 IPv6 无关），命令里写 warp
+outbound_id() {
+    local id=$1
+    [[ "${id}" == warp ]] && id=warp-ipv4
+    if ! outbound_exists "${id}"; then
+        [[ "${id}" == warp-ipv4 ]] && die "还没有开启 WARP，请先运行：easyxray warp setup"
+        die "没有这个出口：$1（可选：direct、block、warp）"
+    fi
+    printf '%s' "${id}"
+}
+
 # route_add 出口 "a.com,geosite:cn,1.2.3.0/24"
 route_add_state() {
     local outbound=$1 items=$2 item kind value rc domains=() ips=() bad=() missing=()
-    outbound_exists "${outbound}" || die "没有这个出口：${outbound}（WARP 需要先运行 warp setup）"
     IFS=',' read -ra list <<<"${items}"
     for item in "${list[@]}"; do
         [[ -z "${item// /}" ]] && continue
@@ -76,15 +86,20 @@ route_add_state() {
 
 # route_del 出口 [项目列表]；不给项目时删除该出口的全部规则
 route_del_state() {
-    local outbound=$1 items=${2:-} item kind value values=()
+    local outbound=$1 items=${2:-} item kind value values=() missing=() current
+    current=$(rules_of "${outbound}")
+    [[ -n "${current}" ]] || die "这个出口没有规则"
     if [[ -z "${items}" ]]; then
         state_update '.routing.rules |= map(select(.outbound != $o))' --arg o "${outbound}"
         return
     fi
     IFS=',' read -ra list <<<"${items}"
     for item in "${list[@]}"; do
-        read -r kind value < <(classify_rule_item "${item}") && values+=("${value}")
+        [[ -z "${item// /}" ]] && continue
+        read -r kind value < <(classify_rule_item "${item}") || value=${item// /}
+        if grep -qxF -- "${value}" <<<"${current}"; then values+=("${value}"); else missing+=("${item// /}"); fi
     done
+    ((${#missing[@]} == 0)) || die "这个出口没有这些规则：${missing[*]}（运行 easyxray route list 查看）"
     state_update '.routing.rules |= map(if .outbound == $o then .domains -= $v | .ips -= $v else . end)
         | .routing.rules |= map(select(((.domains // []) + (.ips // [])) | length > 0))' \
         --arg o "${outbound}" --argjson v "$(printf '%s\n' "${values[@]}" | jq -R . | jq -sc 'map(select(. != ""))')"
@@ -94,7 +109,7 @@ route_del_state() {
 EZ_RULE_ORDER='sort_by(.outbound as $o | ["block", "direct"] | index($o) // 2)'
 
 route_list() {
-    jq -r '(.routing.rules // []) | '"${EZ_RULE_ORDER}"' | .[] | "\(.outbound):\n  " + (((.domains // []) + (.ips // [])) | join("\n  "))' "${EZ_STATE}"
+    jq -r '(.routing.rules // []) | '"${EZ_RULE_ORDER}"' | .[] | "\(if .outbound == "warp-ipv4" then "warp" else .outbound end):\n  " + (((.domains // []) + (.ips // [])) | join("\n  "))' "${EZ_STATE}"
     printf 'QUIC 屏蔽：%s\n' "$([[ "$(state_get '.routing.blockQUIC')" == "true" ]] && echo 开启 || echo 关闭)"
     printf 'BT 屏蔽：%s\n' "$(bt_blocked && echo 开启 || echo 关闭)"
 }

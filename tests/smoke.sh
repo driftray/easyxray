@@ -121,7 +121,13 @@ x route add warp-ipv4 geosite:cn,geoip:cn >/dev/null 2>&1
 x route add direct direct.example.cn >/dev/null 2>&1
 x route add block block.example.cn >/dev/null 2>&1
 check "规则顺序固定为屏蔽、直连、WARP，与添加顺序无关" cfg '[.routing.rules[] | select(.domain or .ip) | .outboundTag] == ["block", "direct", "warp-ipv4", "warp-ipv4"]'
-check "route list 按生效顺序显示" bash -c "bash ${HERE}/easyxray route list | grep -E '^(block|direct|warp-ipv4):' | xargs | grep -qx 'block: direct: warp-ipv4:'"
+check "route list 按生效顺序显示" bash -c "bash ${HERE}/easyxray route list | grep -E '^(block|direct|warp):' | xargs | grep -qx 'block: direct: warp:'"
+x route add warp netflix >/dev/null 2>&1
+check "出口写 warp 等于 warp-ipv4" jq -e '[.routing.rules[] | select(.outbound == "warp-ipv4")] | length == 1 and (.[0].domains | index("geosite:netflix"))' "${SF}"
+check "删除不存在的规则时报错，其他规则不变" bash -c "! bash ${HERE}/easyxray route del warp netflix,openai && grep -q geosite:netflix ${SF}"
+check "出口名称写错时报错" bash -c "! bash ${HERE}/easyxray route del wrap netflix"
+x route del warp-ipv4 netflix >/dev/null 2>&1
+check "旧名称 warp-ipv4 仍可使用" bash -c "! grep -q geosite:netflix ${SF}"
 mv "${SF}.rules" "${SF}"
 warp_uses() { jq -e --arg e "$1" '.outbounds["warp-ipv4"].endpoint == $e' "${SF}" && cfg "${W} | .peers[0].endpoint == \"$1\""; }
 EZ_TEST_WARP_OK=188.114.97.1:2408 x warp endpoint >/dev/null 2>&1

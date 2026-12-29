@@ -25,7 +25,7 @@ usage() {
     help_line "sub [邮箱]" "显示订阅地址和分享链接"
     help_line "doctor" "诊断"
     help_line "update [版本]" "更新 easyxray"
-    help_line "xray version | use [版本] [-y]" "查看或切换 Xray 版本，-y 不确认"
+    help_line "xray version | use [版本] [-y]" "查看 / 切换 Xray 版本，不填为最新，-y 不确认"
     help_group "用户"
     help_line "user list | add [邮箱] | del 邮箱" "管理本机用户，不填邮箱时自动生成"
     help_line "worker join 地址 密钥 | leave" "接入或退出 Worker，在网页上管理用户"
@@ -35,16 +35,16 @@ usage() {
     help_line "protocol list" "查看协议和端口"
     help_line "protocol enable | disable 名称" "开启或关闭协议"
     help_line "protocol set 名称 [设置]" "Hysteria2 和 CloudFront 设置，见 ezx help protocol"
-    help_line "rekey [协议]" "重新生成密钥，不填为全部协议"
+    help_line "rekey [协议]" "更换协议密钥，不填为全部，之后客户端要更新订阅"
     help_line "target show | probe | set 域名" "无域名模式的伪装域名"
     help_group "分流"
     help_line "route list | add | del | quic | bt" "分流规则和屏蔽，见 ezx help route"
-    help_line "warp setup | remove" "开启或关闭 WARP 出口"
+    help_line "warp setup | remove" "开启 / 关闭 WARP，关闭时同时删除 WARP 规则"
     help_line "warp endpoint" "WARP 不通时重新选择地址"
-    help_line "warp ipv6 on|off" "WARP 是否优先 IPv6"
+    help_line "warp ipv6 on|off" "经过 WARP 的网站是否优先 IPv6，规则不变"
     help_line "geo update | auto on|off" "更新分流数据 / 每周自动更新"
     help_group "维护"
-    help_line "backup [文件]" "备份用户、密钥和设置，默认保存到 /root"
+    help_line "backup [文件]" "备份到 /root 或指定文件，恢复见 ezx help install"
     help_line "apply | rollback" "重新生成配置 / 恢复上一份配置"
     help_line "log debug [分钟] | normal | show" "临时打开调试日志，默认 30 分钟后恢复"
     help_line "mptcp on|off" "系统的 MPTCP，默认关闭"
@@ -111,7 +111,7 @@ usage_route() {
   route quic block|allow              屏蔽或允许 QUIC
   route bt block|allow                屏蔽或允许 BT
 
-出口：direct（直连）、block（屏蔽）、warp-ipv4
+出口：direct（直连）、block（屏蔽）、warp（走 WARP）
 规则：用逗号分隔，例如 anthropic,example.com,geoip:cn
       不带前缀的名称在 geosite 列表里查找，anthropic 等于 geosite:anthropic
 EOF
@@ -622,16 +622,18 @@ cmd_target() {
 
 cmd_route() {
     need_installed
-    local action=${1:-list}
+    local action=${1:-list} outbound
     case "${action}" in
     list) route_list ;;
     add)
-        [[ -n "${2:-}" && -n "${3:-}" ]] || die "用法：easyxray route add 出口 规则（例如 route add warp-ipv4 anthropic,example.com）"
-        apply_change route_add_state "$2" "$3" && ok "已添加分流规则"
+        [[ -n "${2:-}" && -n "${3:-}" ]] || die "用法：easyxray route add 出口 规则（例如 route add warp anthropic,example.com）"
+        outbound=$(outbound_id "$2") || return 1
+        apply_change route_add_state "${outbound}" "$3" && ok "已添加分流规则"
         ;;
     del)
         [[ -n "${2:-}" ]] || die "用法：easyxray route del 出口 [规则]"
-        apply_change route_del_state "$2" "${3:-}" && ok "已删除分流规则"
+        outbound=$(outbound_id "$2") || return 1
+        apply_change route_del_state "${outbound}" "${3:-}" && ok "已删除分流规则"
         ;;
     quic)
         case "${2:-}" in
@@ -690,7 +692,8 @@ cmd_xray() {
             case "${arg}" in
             -y | --yes) yes=1 ;;
             -*) die "用法：easyxray xray use [版本] [-y]" ;;
-            *) version=${arg} ;;
+            latest) version=latest ;;
+            *) version=v${arg#v} ;;
             esac
         done
         require_root
