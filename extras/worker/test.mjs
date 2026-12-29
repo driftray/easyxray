@@ -38,9 +38,17 @@ function sampleNodes(user, host) {
   };
 }
 
-const sampleFile = process.argv[2];
+// --nodes 文件...：只检查 Worker 是否接受这些由 easyxray 实际生成的节点（tests/smoke.sh 使用）
+const nodesOnly = process.argv[2] === '--nodes';
+const sampleFile = nodesOnly ? '' : process.argv[2];
+// 换成测试用的域名，和订阅地址一致
+function readSample(file) {
+  const raw = readFileSync(file, 'utf8');
+  const host = JSON.parse(raw).nodes[0].link.match(/@([^:]+):/)[1];
+  return JSON.parse(raw.replaceAll(host, 'a.example.com'));
+}
 const servers = {
-  ['https://a.example.com/s/' + 'a'.repeat(32) + '/json']: sampleFile ? JSON.parse(readFileSync(sampleFile, 'utf8')) : sampleNodes('share', 'a.example.com'),
+  ['https://a.example.com/s/' + 'a'.repeat(32) + '/json']: sampleFile ? readSample(sampleFile) : sampleNodes('share', 'a.example.com'),
   ['https://b.example.com/s/' + 'b'.repeat(32) + '/json']: sampleNodes('share', 'b.example.com'),
 };
 const down = new Set();
@@ -127,6 +135,21 @@ const post = (action, body, headers = {}) =>
   });
 const getState = async () => (await req('/admin/api/state', { headers: { Authorization: auth } })).json();
 const decode = (b64) => new TextDecoder().decode(Uint8Array.from(atob(b64), (c) => c.charCodeAt(0)));
+
+if (nodesOnly) {
+  const post = async (path, headers, body) => (await req(path, { method: 'POST', headers, body: JSON.stringify(body) })).json();
+  const admin = { Authorization: 'Basic ' + btoa('admin:test-password'), 'X-Requested-With': 'easyxray' };
+  for (const [i, file] of process.argv.slice(3).entries()) {
+    const { nodes } = JSON.parse(readFileSync(file, 'utf8'));
+    const host = nodes[0].link.match(/@([^:]+):/)[1];
+    const ip = /^[\d.]+$/.test(host);
+    const { id } = await post('/admin/api/server-add', admin, { name: 's' + i });
+    const { key } = await post('/admin/api/agent-key', admin, { id });
+    const r = await post('/agent/sync', { Authorization: 'Bearer ' + key }, { version: '1.2.1', wake: ip ? '' : 'https://' + host + '/s/' + 'a'.repeat(32) + '/wake', address: ip ? host : '', users: [{ email: 'a@xray.fake', nodes }], conflicts: [] });
+    check(file.split('/').pop() + '：' + nodes.length + ' 个节点' + (r.error ? '，' + r.error : ''), r.ok === true && nodes.length > 0);
+  }
+  process.exit(fail === 0 && pass > 0 ? 0 : 1);
+}
 
 console.log('认证');
 check('未登录访问管理页返回 401', (await req('/admin')).status === 401);
@@ -990,15 +1013,17 @@ console.log('无域名与应急服务器');
   await npost('server-update', { id: bid, name: '应急通道', standby: true });
   check('名称已有「应急」时不重复', (await groupsOf(token))['故障切换'].at(-1) === '应急通道_Reality-Vision');
   const bad = await join(bid, IP, { wake: '', address: '<script>' });
-  await bad(['alice']);
+  check('没有正确的地址时不接受节点', (await bad(['alice'])).error.includes('地址不是这台服务器'));
+  await bad([]);
   check('地址不是 IP 时忽略', (await nst()).agents[bid].host === '' && !(await nst()).agents[bid].noDomain);
+  await (await join(bid, IP, { wake: '', address: IP }))(['alice']);
   // 经过 CloudFront 的节点：只供手动选择，协议限制跟随 XHTTP-TLS
   const { key: cfKey } = await npost('agent-key', { id: jp });
   const withCdn = (n, manual) => {
     const list = sampleNodes(n, 'jp.example.com').nodes;
     return [...list, { ...list[2], label: 'XHTTP-CloudFront', link: list[2].link.replace(/#.*/, '&extra=%7B%7D#' + n + '_XHTTP-CloudFront'), manual }];
   };
-  const syncCdn = (names, manual) => call('/agent/sync', { method: 'POST', headers: { Authorization: 'Bearer ' + cfKey }, body: JSON.stringify({ version: '1.2.0', wake: '', users: names.map((n) => ({ email: n + '@xray.fake', nodes: withCdn(n, manual) })), conflicts: [] }) });
+  const syncCdn = (names, manual) => call('/agent/sync', { method: 'POST', headers: { Authorization: 'Bearer ' + cfKey }, body: JSON.stringify({ version: '1.2.0', wake: 'https://jp.example.com/s/' + 'a'.repeat(32) + '/wake', users: names.map((n) => ({ email: n + '@xray.fake', nodes: withCdn(n, manual) })), conflicts: [] }) });
   await npost('user-add', { name: 'xhttp', servers: [jp], protocols: ['xhttp-tls'] });
   await syncCdn(['alice', 'limited', 'xhttp'], true);
   const linksOf = async (name) => decode(await (await call('/s/' + (await nst()).users.find((u) => u.name === name).token)).text()).trim().split('\n');
@@ -1008,13 +1033,62 @@ console.log('无域名与应急服务器');
   check('CloudFront 节点只能手动选择', g['节点选择'].includes('JP_XHTTP-CloudFront') && ['自动选择', '故障切换', 'JP_自动选择'].every((k) => g[k].length > 0 && !g[k].includes('JP_XHTTP-CloudFront')));
   check('CloudFront 节点跟随 XHTTP-TLS 的协议限制', (await linksOf('xhttp')).length === 2 && !(await linksOf('limited')).some((l) => l.includes('CloudFront')));
   const syncXray = async (xray) => {
-    await call('/agent/sync', { method: 'POST', headers: { Authorization: 'Bearer ' + cfKey }, body: JSON.stringify({ version: '1.2.1', xray, wake: '', users: ['alice', 'limited', 'xhttp'].map((n) => ({ email: n + '@xray.fake', nodes: withCdn(n, true) })), conflicts: [] }) });
+    await call('/agent/sync', { method: 'POST', headers: { Authorization: 'Bearer ' + cfKey }, body: JSON.stringify({ version: '1.2.1', xray, wake: 'https://jp.example.com/s/' + 'a'.repeat(32) + '/wake', users: ['alice', 'limited', 'xhttp'].map((n) => ({ email: n + '@xray.fake', nodes: withCdn(n, true) })), conflicts: [] }) });
     return (await nst()).agents[jp].xray;
   };
   check('显示服务器上报的 Xray 版本', (await syncXray('v26.12.22')) === 'v26.12.22');
   check('没有上报或格式不对时不显示', (await syncXray(undefined)) === '' && (await syncXray('<b>')) === '');
   await syncCdn(['alice', 'limited', 'xhttp'], 'yes');
   check('manual 只认 true', (await groupsOf(token))['自动选择'].includes('JP_XHTTP-CloudFront'));
+}
+
+console.log('检查服务器上报的节点');
+{
+  const benv = { DB: new MemD1(), ADMIN_PASSWORD: 'pw', TEST_CONNECT };
+  const A = { Authorization: 'Basic ' + btoa('admin:pw'), 'X-Requested-With': 'easyxray' };
+  const call = (path, opts) => worker.fetch(new Request(ORIGIN + path, opts), benv, { waitUntil: () => {} });
+  const post = async (path, headers, body) => (await call(path, { method: 'POST', headers, body: JSON.stringify(body) })).json();
+  const { id } = await post('/admin/api/server-add', A, { name: 'S' });
+  const { key } = await post('/admin/api/agent-key', A, { id });
+  await post('/admin/api/user-add', A, { name: 'alice', all: true });
+  const H = 'n.example.com';
+  const pbk = 'A'.repeat(43);
+  const link = 'vless://u@' + H + ':443?security=reality&type=tcp';
+  const yaml = ['  - name: "alice_R"', '    type: vless', '    server: ' + H, '    port: 443', '    uuid: u', '    alpn: [h2]', '    xhttp-opts:', '      path: /p', '      download-settings:', '        server: 192.0.2.9', '        port: 443', '    reality-opts:', '      public-key: ' + pbk, '      short-id: 0123abcd'];
+  const good = { protocol: 'reality-vision', label: 'R', link: link + '#alice_R', mihomo: yaml.join('\n') };
+  const send = async (nodes) => post('/agent/sync', { Authorization: 'Bearer ' + key }, { version: '1.2.1', wake: 'https://' + H + '/s/' + 'a'.repeat(32) + '/wake', users: [{ email: 'alice@xray.fake', nodes }], conflicts: [] });
+  const token = (await (await call('/admin/api/state', { headers: A })).json()).users[0].token;
+  const sub = async () => (await (await call('/s/' + token)).text()) + (await (await call('/s/' + token + '/mihomo')).text());
+  check('正常的节点可以接收，包括嵌套的字段', (await send([good])).ok === true);
+  const before = await sub();
+  const line = (i, ...text) => [...yaml.slice(0, i), ...text, ...yaml.slice(i + 1)].join('\n');
+  const attacks = {
+    '链接里换行夹带节点': { link: link + '\nvless://evil@198.51.100.9:443?x=1#S_R' },
+    '名字里换行夹带节点': { link: link + '#a\nvless://evil@198.51.100.9:443?x=1' },
+    '链接指向其他服务器': { link: link.replace(H, 'other.example.com') },
+    '链接用其他类型': { link: 'http://u@' + H + ':443?x=1' },
+    '链接端口超出范围': { link: link.replace(':443', ':70000') },
+    'mihomo 夹带规则': { mihomo: good.mihomo + '\nrules:\n  - MATCH,DIRECT' },
+    'mihomo 夹带节点': { mihomo: good.mihomo + '\n  - name: "x"\n    type: direct' },
+    'mihomo 用回车夹带内容': { mihomo: line(4, '    uuid: u\rrules: []') },
+    'mihomo 指向其他服务器': { mihomo: line(2, '    server: other.example.com') },
+    'mihomo 改成直连': { mihomo: line(1, '    type: direct') },
+    'mihomo 有不认识的字段': { mihomo: good.mihomo + '\n    dialer-proxy: x' },
+    'mihomo 用对象自带的属性名': { mihomo: good.mihomo + '\n    constructor: x' },
+    'mihomo 字段重复': { mihomo: good.mihomo + '\n    port: 443' },
+    'mihomo 用锚点和注释': { mihomo: line(4, '    uuid: &a u # x') },
+    'mihomo 用花括号': { mihomo: line(7, '      path: {a: b}') },
+    'mihomo 缩进不正确': { mihomo: line(3, '      port: 443') },
+    'mihomo 嵌套字段没有内容': { mihomo: line(13) + '\n    tls: true\n    xhttp-opts:' },
+    'mihomo 缺少地址': { mihomo: yaml.slice(0, 2).join('\n') },
+    '公钥长度不正确': { mihomo: line(12, '      public-key: abc') },
+    '名称里有引号和换行': { label: 'R"\nrules:' },
+    '协议不是文字': { protocol: undefined },
+  };
+  for (const [name, change] of Object.entries(attacks)) check('拒绝：' + name, (await send([good, { ...good, ...change }])).error !== undefined);
+  check('拒绝：节点太多', (await send(Array(21).fill(good))).error.includes('节点太多'));
+  check('原因里写明节点和字段', /节点 R 没有通过检查：mihomo 片段里有不认识的字段 dialer-proxy.*先更新管理页面/.test((await send([{ ...good, mihomo: good.mihomo + '\n    dialer-proxy: x' }])).error));
+  check('拒绝后订阅保持上次的节点', (await sub()) === before && before.includes('S_R'));
 }
 
 console.log('Cloudflare Access 登录');

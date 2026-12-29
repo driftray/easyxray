@@ -13,7 +13,7 @@
 // 部署方法见同目录的 README.md。
 
 // 管理页面自己的版本，和 easyxray 的版本无关。修改时同时改 VERSION 文件，已部署的页面靠它检查新版本
-const WORKER_VERSION = '2.6.0';
+const WORKER_VERSION = '2.6.1';
 const PROTOCOLS = [
   ['reality-vision', 'Reality-Vision'],
   ['hysteria2', 'Hysteria2'],
@@ -194,16 +194,80 @@ async function pull(server) {
     if (!res.ok) throw new Error('HTTP ' + res.status);
     const data = await res.json();
     if (!data || data.format !== 'easyxray-nodes' || !Array.isArray(data.nodes)) throw new Error('返回的不是 easyxray 的 JSON 订阅');
-    return { nodes: cleanNodes(data.nodes), generator: String(data.generator || ''), error: '' };
+    return { nodes: cleanNodes(data.nodes, new URL(server.url).hostname), generator: String(data.generator || ''), error: '' };
   } catch (e) {
     return { nodes: [], generator: '', error: e && e.name === 'TimeoutError' ? '连接超时' : (e && e.message) || '连接失败' };
   }
 }
 
-function cleanNodes(list) {
-  return list
-    .filter((n) => n && typeof n.link === 'string' && typeof n.mihomo === 'string' && typeof n.label === 'string')
-    .map((n) => ({ protocol: String(n.protocol || ''), label: n.label, link: n.link.trim(), mihomo: n.mihomo, ...(n.manual === true ? { manual: true } : {}) }));
+// ---------- 检查节点 ----------
+//
+// 节点会合并到用户的订阅里，和其他服务器的节点放在一起，所以不能原样接收：一台服务器被入侵后，可以借换行往订阅里添加别的节点或规则，
+// 也可以用写错的内容让整个订阅无法导入。这里只接受 easyxray 会生成的写法，有一处不符合就整份拒绝，继续使用上次的节点。
+// easyxray 的 mihomo 片段增加字段时，要同时加到这里，并且先更新管理页面
+
+const MAX_NODES = 20; // 一个用户在一台服务器上的节点数
+const LINK = /^(?:vless|hysteria2):\/\/[^\s@/?#]+@([A-Za-z0-9.-]+):(\d{1,5})\?[!-"$-~]*(?:#[^\s\x00-\x1f\x7f]*)?$/;
+const HOST = /^[A-Za-z0-9.-]+$/;
+const BOOL = /^(true|false)$/;
+const WORD = /^[a-z0-9-]+$/;
+const ALPN = /^\[(h2|h3|http\/1\.1)(, ?(h2|h3|http\/1\.1))*\]$/;
+const PATH = /^\/[A-Za-z0-9/._~-]*$/;
+const PORT = { test: (v) => /^\d{1,5}$/.test(v) && Number(v) >= 1 && Number(v) <= 65535 };
+// mihomo 片段允许的字段和值，嵌套的对象是下一级
+const MIHOMO = {
+  type: /^(vless|hysteria2)$/, server: HOST, port: PORT, uuid: /^[A-Za-z0-9-]+$/, password: /^[A-Za-z0-9._~+/=-]+$/,
+  network: /^(tcp|xhttp)$/, flow: WORD, 'packet-encoding': WORD, udp: BOOL, tls: BOOL, servername: HOST, sni: HOST, alpn: ALPN, 'client-fingerprint': WORD,
+  obfs: WORD, 'obfs-password': /^[A-Za-z0-9._~+/=-]+$/, ports: /^\d{1,5}(-\d{1,5})?(,\d{1,5}(-\d{1,5})?)*$/, 'hop-interval': /^\d{1,5}$/,
+  'reality-opts': { 'public-key': /^[A-Za-z0-9_-]{43}$/, 'short-id': /^([0-9a-f]{2}){1,8}$/, 'support-x25519mlkem768': BOOL },
+  'xhttp-opts': {
+    path: PATH, host: HOST, mode: WORD,
+    'download-settings': { path: PATH, host: HOST, server: HOST, port: PORT, tls: BOOL, alpn: ALPN, servername: HOST, 'client-fingerprint': WORD },
+  },
+};
+
+// 检查 mihomo 片段，返回最外层的字段；不符合时抛出错误。第一行是名字，之后每级缩进多 2 格，同一级的字段不能重复
+function parseMihomo(snippet) {
+  const [first, ...lines] = snippet.replace(/\n+$/, '').split('\n');
+  if (!/^ {2}- name: "[^"\\\x00-\x1f\x7f]*"$/.test(first)) throw new Error('mihomo 片段的第一行不正确');
+  const stack = [{ fields: MIHOMO, seen: {} }];
+  let open = false; // 上一行是不是嵌套字段的开头
+  for (const line of lines) {
+    const m = line.match(/^( +)([a-z0-9-]+):(?: (.+))?$/);
+    const level = m ? (m[1].length - 4) / 2 : -1;
+    if (open ? level !== stack.length - 1 : !(Number.isInteger(level) && level >= 0 && level < stack.length)) throw new Error('mihomo 片段的格式不正确');
+    stack.length = level + 1;
+    const { fields, seen } = stack[level];
+    const rule = Object.hasOwn(fields, m[2]) ? fields[m[2]] : null;
+    if (!rule) throw new Error('mihomo 片段里有不认识的字段 ' + m[2].slice(0, 40));
+    open = !rule.test;
+    if (Object.hasOwn(seen, m[2]) || (open ? m[3] !== undefined : !rule.test(m[3] || ''))) throw new Error('mihomo 片段的 ' + m[2] + ' 不正确');
+    seen[m[2]] = m[3] || '';
+    if (open) stack.push({ fields: rule, seen: {} });
+  }
+  if (open) throw new Error('mihomo 片段不完整');
+  return stack[0].seen;
+}
+
+// 检查一个用户在一台服务器上的节点，host 是这台服务器的域名或 IP。不符合时抛出错误
+function cleanNodes(list, host) {
+  if (list.length > MAX_NODES) throw new Error('节点太多');
+  return list.map((n) => {
+    if (!n || typeof n.link !== 'string' || typeof n.mihomo !== 'string' || typeof n.label !== 'string') throw new Error('节点格式不正确');
+    if (!/^[A-Za-z0-9-]{1,40}$/.test(n.label)) throw new Error('节点名称不正确');
+    try {
+      if (typeof n.protocol !== 'string' || !/^[a-z0-9-]{1,40}$/.test(n.protocol)) throw new Error('协议不正确');
+      const link = n.link.trim();
+      const m = link.length <= 4096 && link.match(LINK);
+      if (!m || !PORT.test(m[2])) throw new Error('分享链接的格式不正确');
+      const mihomo = n.mihomo.length <= 4096 ? parseMihomo(n.mihomo) : {};
+      if (!mihomo.type || !mihomo.server || !mihomo.port) throw new Error('mihomo 片段不完整');
+      if ([m[1], mihomo.server].some((h) => h.toLowerCase() !== host.toLowerCase())) throw new Error('地址不是这台服务器');
+      return { protocol: n.protocol, label: n.label, link, mihomo: n.mihomo, ...(n.manual === true ? { manual: true } : {}) };
+    } catch (e) {
+      throw new Error('节点 ' + n.label + ' 没有通过检查：' + e.message);
+    }
+  });
 }
 
 // 把拉取结果写进缓存；失败时保留上次的节点
@@ -314,8 +378,6 @@ async function agent(req, env, ctx, path) {
   if (!body || !Array.isArray(body.users)) return json({ error: '上报内容格式不正确' }, 400);
 
   const userName = (email) => (typeof email === 'string' && email.endsWith(USER_DOMAIN) ? email.slice(0, -USER_DOMAIN.length) : '');
-  const reported = new Map();
-  for (const u of body.users) if (u && userName(u.email) && Array.isArray(u.nodes)) reported.set(userName(u.email), JSON.stringify(cleanNodes(u.nodes)));
   const conflicts = (Array.isArray(body.conflicts) ? body.conflicts : []).map(userName).filter(Boolean);
 
   const cfg = await loadConfig(env);
@@ -324,6 +386,13 @@ async function agent(req, env, ctx, path) {
   const wakeOk = /^https:\/\/[A-Za-z0-9.-]+(:\d+)?\/s\/[0-9a-f]{32}\/wake$/.test(wake);
   // 无域名模式的服务器没有唤醒地址，只报公网 IP，靠每 10 分钟的定时同步
   const address = !wakeOk && /^\d{1,3}(\.\d{1,3}){3}$/.test(body.address) ? body.address : '';
+  const reported = new Map();
+  try {
+    const host = wakeOk ? new URL(wake).hostname : address;
+    for (const u of body.users) if (u && userName(u.email) && Array.isArray(u.nodes)) reported.set(userName(u.email), JSON.stringify(cleanNodes(u.nodes, host)));
+  } catch (e) {
+    return json({ error: e.message + '。如果刚更新过 easyxray，请先更新管理页面' }, 400);
+  }
   const label = server && serverLabel(server, agentHost(wakeOk || address ? { wake_url: wakeOk ? wake : '', address } : a));
 
   // 只写有变化的内容，节省 D1 写入次数

@@ -29,6 +29,8 @@ check() {
 }
 cfg() { jq -e "$1" "${C}"; }
 # 第一个通用订阅文件 / mihomo 订阅文件
+# 管理页面只接受已知写法的节点（extras/worker 的 cleanNodes），这里用实际生成的节点核对。没有 node 时跳过
+worker_accepts() { ! command -v node >/dev/null 2>&1 || node "${HERE}/extras/worker/test.mjs" --nodes "$@"; }
 sub_plain() { find "${R}/etc/easyxray/subscribe" -type f ! -name '*.yaml' ! -name '*.json' | sort | head -1; }
 sub_yaml() { find "${R}/etc/easyxray/subscribe" -type f -name '*.yaml' | sort | head -1; }
 xray_ok() { XRAY_LOCATION_ASSET=$(dirname "${XRAY}") "${XRAY}" run -test -confdir "${R}/etc/easyxray/xray" </dev/null; }
@@ -73,6 +75,7 @@ json_file=${sub_file}.json
 check "JSON 订阅有 5 个节点，链接和通用订阅一致" bash -c "jq -e '.format == \"easyxray-nodes\" and .version == 1 and (.nodes | length == 5)' ${json_file} >/dev/null && diff <(jq -r '.nodes[].link' ${json_file}) <(base64 -d < ${sub_file})"
 check "JSON 订阅每个节点有协议、label 和 mihomo 片段" jq -e '[.nodes[] | (.protocol | length > 0) and (.label | test("^[A-Za-z0-9-]+$")) and (.mihomo | startswith("  - name: \"")) and (.label as $l | .name | endswith("_" + $l))] | all' "${json_file}"
 check "JSON 订阅的 mihomo 片段和 mihomo 订阅一致" bash -c "diff <(jq -r '.nodes[].mihomo' ${json_file}) <(sed -n '/^proxies:/,/^proxy-groups:/p' ${mihomo_file} | sed '1d;\$d')"
+check "管理页面接受全部协议的节点" worker_accepts "${json_file}"
 check "Nginx 提供 JSON 订阅" grep -q '/json\$" {' "${N}"
 check "Nginx 提供 mihomo 订阅" grep -q 'mihomo_token.yaml' "${N}"
 check "第一个用户是 @xray.fake" bash -c "grep -q '@xray.fake' ${R}/etc/easyxray/state.json"
@@ -159,6 +162,7 @@ export -f links mihomo sub_plain sub_yaml
 check "新安装默认不混淆" hy '.streamSettings | has("finalmask") | not'
 check "不混淆时链接和 mihomo 配置里没有混淆参数" bash -c "! (links; mihomo) | grep -q obfs"
 x protocol set hysteria2 obfs on >/dev/null 2>&1
+check "管理页面接受带混淆的节点" worker_accepts "$(sub_plain).json"
 check "打开混淆后入站有 Salamander" hy '.streamSettings.finalmask.udp[0].type == "salamander"'
 check "打开混淆后链接和 mihomo 配置带混淆密码" bash -c "pw=\$(jq -r .protocols.hysteria2.obfsPassword ${S}); links | grep -q \"obfs=salamander&obfs-password=\${pw}\" && mihomo | grep -q \"obfs-password: \${pw}\""
 check "打开混淆后配置有效" xray_ok
@@ -172,6 +176,7 @@ x protocol set hysteria2 obfs off >/dev/null 2>&1
 check "关闭混淆" hy '.streamSettings | has("finalmask") | not'
 hport=$(jq -r .protocols.hysteria2.port "${S}")
 x protocol set hysteria2 hop on >/dev/null 2>&1
+check "管理页面接受带端口跳跃的节点" worker_accepts "$(sub_plain).json"
 check "端口跳跃默认范围 16384-16402" jq -e '.protocols.hysteria2.hopPorts == "16384-16402"' "${S}"
 check "端口跳跃链接带 mport，mihomo 配置带 ports" bash -c "links | grep -q 'mport=16384-16402' && mihomo | grep -q 'ports: 16384-16402'"
 check "生成 nftables 转发规则" grep -q "udp dport 16384-16402 redirect to :${hport}" "${R}/etc/easyxray/hop.nft"
@@ -191,6 +196,7 @@ cat "${R}"/etc/easyxray/xray/*.json >"${R}/cdn-xray-before"
 check "CloudFront 域名和下行地址不正确时拒绝" bash -c "! bash ${HERE}/easyxray protocol set xhttp-tls cdn https://d1.cloudfront.net && ! bash ${HERE}/easyxray protocol set xhttp-tls cdn d1.cloudfront.net 'a b' && ! bash ${HERE}/easyxray protocol set xhttp-tls cdn"
 cdnsub d1.cloudfront.net 192.0.2.10
 check "多一个只供手动选择的 CloudFront 节点" jq -e '[.nodes[] | select(.manual)] | length == 1 and .[0].label == "XHTTP-CloudFront" and .[0].protocol == "xhttp-tls"' "${cdnf}.json"
+check "管理页面接受 CloudFront 节点" worker_accepts "${cdnf}.json"
 check "原来的节点和 Xray 配置不变" bash -c "jq -S '[.nodes[] | select(.manual | not)]' ${cdnf}.json | diff - ${R}/cdn-before.json && cat ${R}/etc/easyxray/xray/*.json | diff - ${R}/cdn-xray-before"
 cdnlink=$(jq -r '.nodes[] | select(.manual) | .link' "${cdnf}.json")
 cdnparam() {
@@ -676,6 +682,7 @@ check "恢复后配置有效" xray_ok
 x uninstall --purge >/dev/null 2>&1 <<<"y"
 mkdir -p "${R}/etc/easyxray"
 x install --no-domain --target www.example.org --address 192.0.2.10 --full --email alice@example.com >/dev/null 2>&1
+check "管理页面接受无域名安装的节点" worker_accepts "$(sub_plain).json"
 x user add bob@example.com >/dev/null 2>&1
 pick() { printf '%b' "$1" | x menu 2>&1; }
 check "主菜单分组显示" bash -c "grep -q 日常 <<<'$(pick '0\n')' && grep -q '诊断与日志' <<<'$(pick '0\n')'"
