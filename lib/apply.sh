@@ -190,7 +190,7 @@ ez_apply() {
         return 1
     fi
     snapshot_prune
-    warp_units
+    warp_recover_cleanup
     worker_notify_change
     return 0
 }
@@ -232,7 +232,6 @@ ez_rollback() {
     if ((rc == 0)) && health_check; then
         rm -rf "${last}" "${current}"
         worker_units
-        warp_units
         worker_notify_change
         ok "已恢复"
         return 0

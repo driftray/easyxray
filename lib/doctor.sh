@@ -122,18 +122,7 @@ ez_doctor() {
 
     info "分流"
     if [[ -n "$(state_get '.outbounds["warp-ipv4"].privateKey')" ]]; then
-        doc_ok "WARP 出口已配置（$(warp_prefers_ipv6 && echo "优先 IPv6，用户态网络栈" || echo "只用 IPv4，内核 TUN")）；规则：$(jq -r '[.routing.rules[]? | select(.outbound == "warp-ipv4") | (.domains + .ips)[]] | join(", ")' "${EZ_STATE}")"
-        if ! warp_recover_on; then
-            doc_ok "WARP 自动恢复：关闭"
-        elif ! systemctl is-active --quiet easyxray-warp.timer; then
-            doc_bad "WARP 自动恢复已打开，但定时检查没有运行（运行 easyxray apply 修复）"
-        else
-            doc_ok "WARP 自动恢复：打开"
-            if warp_alive; then doc_ok "WARP 连接正常"; else doc_bad "WARP 不通，经过它的网站打不开（连续 ${EZ_WARP_MAX_FAILS} 次检查不通时自动重启 Xray，也可以现在运行 systemctl restart easyxray）"; fi
-            if (($(warp_restarts) > 0)); then
-                doc_warn "24 小时内因 WARP 不通自动重启过 $(warp_restarts) 次，最近一次 $(date -d "@$(jq '.restarts[-1]' <<<"$(warp_status)")" '+%F %T')"
-            fi
-        fi
+        doc_ok "WARP 出口已配置（$(warp_prefers_ipv6 && echo "优先 IPv6，用户态网络栈" || echo "只用 IPv4，内核 TUN")）；地址 $(state_get '.outbounds["warp-ipv4"].endpoint')；规则：$(jq -r '[.routing.rules[]? | select(.outbound == "warp-ipv4") | (.domains + .ips)[]] | join(", ")' "${EZ_STATE}")"
     else
         doc_ok "没有配置 WARP"
     fi

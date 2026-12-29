@@ -6,7 +6,12 @@
 #   仅 IPv4（老配置没有这个字段时）：只配 IPv4 地址，内核 TUN
 
 EZ_WARP_API=https://api.cloudflareclient.com/v0a2158/reg
-EZ_WARP_ENDPOINT=162.159.192.1:2408
+# WARP 的入口地址，按顺序测试，第一个是默认地址
+EZ_WARP_ENDPOINTS=(162.159.192.1:2408 188.114.96.1:2408 162.159.195.1:2408 188.114.97.1:2408)
+# 每个地址用多少个本地端口测试
+EZ_WARP_TEST_COUNT=20
+# 测试时临时使用的本机端口
+EZ_WARP_TEST_PORT=31311
 
 # 注册一个 WARP 设备并写进 .outbounds["warp-ipv4"]
 warp_setup_state() {
@@ -35,8 +40,89 @@ warp_setup_state() {
             addressV4: ($v4 + "/32"), addressV6: (if $v6 == "" then "" else $v6 + "/128" end),
             reserved: $reserved, endpoint: $endpoint, preferIPv6: ($v6 != ""), registeredAt: $now}' \
         --arg tag "${tag}" --arg priv "${priv}" --arg peer "${peer}" --arg v4 "${v4}" --arg v6 "${v6}" \
-        --argjson reserved "${reserved}" --arg endpoint "${EZ_WARP_ENDPOINT}" \
+        --argjson reserved "${reserved}" --arg endpoint "${EZ_WARP_ENDPOINTS[0]}" \
         --arg now "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+}
+
+# ---------- 选择入口地址 ----------
+#
+# 有的服务器到某个入口地址的一部分连接不通：同一个地址，用有的本地端口能连，有的一直没有回应。
+# Xray 启动时随机选一个本地端口并一直使用，选到不通的端口时，经过 WARP 的网站全部打不开。
+# 所以每个地址都用多个本地端口测试，选第一个全部能通的
+
+# 测试一个入口地址，输出连续能通的端口数，遇到不通的就停止。
+# 临时启动一个 Xray，每个 WARP 出口各用一个随机的本地端口，按 socks 用户名选择出口。
+# 测试时用 EZ_TEST_WARP_OK 指定能通的地址，其他地址只通 3 个；EZ_TEST_WARP_OK=none 时全部不通
+warp_probe() {
+    if no_system; then
+        case " ${EZ_TEST_WARP_OK:-${EZ_WARP_ENDPOINTS[0]}} " in
+        *" $1 "*) echo "${EZ_WARP_TEST_COUNT}" ;;
+        " none ") echo 0 ;;
+        *) echo 3 ;;
+        esac
+        return 0
+    fi
+    local dir pid i passed=0
+    dir=$(mktemp -d) || return 1
+    outbounds_json | jq --arg endpoint "$1" --argjson n "${EZ_WARP_TEST_COUNT}" --argjson port "${EZ_WARP_TEST_PORT}" '
+        (.[] | select(.tag == "warp-ipv4") | .settings.peers[0].endpoint = $endpoint | .settings.noKernelTun = true) as $warp |
+        [range($n) | "p\(.)"] as $names | {
+            log: {loglevel: "none"},
+            inbounds: [{listen: "127.0.0.1", port: $port, protocol: "socks",
+                settings: {auth: "password", accounts: [$names[] | {user: ., pass: "test"}]}}],
+            outbounds: ([{tag: "block", protocol: "blackhole"}] + [$names[] as $name | $warp + {tag: $name}]),
+            routing: {rules: [$names[] | {type: "field", user: [.], outboundTag: .}]}
+        }' >"${dir}/config.json" || { rm -rf "${dir}"; return 1; }
+    "${EZ_XRAY_BIN}" run -c "${dir}/config.json" >/dev/null 2>&1 &
+    pid=$!
+    for ((i = 0; i < 20; i++)); do
+        port_in_use "${EZ_WARP_TEST_PORT}" tcp && break
+        sleep 0.2
+    done
+    # 握手没有回应时 5 秒后会重发，7 秒内能容忍一次丢包
+    for ((i = 0; i < EZ_WARP_TEST_COUNT; i++)); do
+        curl -s -m 7 -x "socks5h://p${i}:test@127.0.0.1:${EZ_WARP_TEST_PORT}" https://www.cloudflare.com/cdn-cgi/trace 2>/dev/null |
+            grep -qE '^warp=(on|plus)$' || break
+        passed=$((passed + 1))
+    done
+    kill "${pid}" 2>/dev/null
+    wait "${pid}" 2>/dev/null
+    rm -rf "${dir}"
+    echo "${passed}"
+}
+
+# 依次测试入口地址并写进状态：选第一个全部能通的；没有时选其中最好的；全部不通时不修改并返回失败
+warp_endpoint_state() {
+    local endpoint passed best='' most=0
+    for endpoint in "${EZ_WARP_ENDPOINTS[@]}"; do
+        passed=$(warp_probe "${endpoint}") || passed=0
+        if ((passed > most)); then
+            best=${endpoint}
+            most=${passed}
+        fi
+        if ((passed >= EZ_WARP_TEST_COUNT)); then
+            info "测试 WARP 地址 ${endpoint}：${passed} 次全部能通"
+            break
+        fi
+        info "测试 WARP 地址 ${endpoint}：第 $((passed + 1)) 次不通"
+    done
+    if [[ -z "${best}" ]]; then
+        err "所有 WARP 地址都不通，可能是服务器商限制了 WARP"
+        return 1
+    fi
+    ((most >= EZ_WARP_TEST_COUNT)) || warn "没有全部能通的地址，使用其中较好的 ${best}，WARP 可能时通时断"
+    state_update '.outbounds["warp-ipv4"].endpoint = $endpoint' --arg endpoint "${best}"
+}
+
+# 1.2.2 的自动恢复（定时检查，不通时重启 Xray）已由选择地址代替，删除留下的定时任务、记录和设置
+warp_recover_cleanup() {
+    rm -f "${EZ_ETC}/warp-status.json" "${EZ_ETC}/warp.log"
+    [[ -z "$(state_get '.outbounds["warp-ipv4"].autoRecover')" ]] || state_update 'del(.outbounds["warp-ipv4"].autoRecover)'
+    no_system && return 0
+    [[ -f /etc/systemd/system/easyxray-warp.timer ]] || return 0
+    systemctl disable --now easyxray-warp.timer >/dev/null 2>&1
+    rm -f /etc/systemd/system/easyxray-warp.{service,timer}
+    systemctl daemon-reload
 }
 
 # 开启 WARP 时默认分流的规则
@@ -45,6 +131,7 @@ EZ_WARP_DEFAULT_RULES="geosite:cn,geoip:cn"
 # 注册 WARP，并在还没有 WARP 规则时加上默认规则
 warp_enable_state() {
     warp_setup_state warp-ipv4
+    warp_endpoint_state || warn "已使用默认地址，可以稍后运行 easyxray warp endpoint 重新选择"
     if [[ "$(jq '[.routing.rules[]? | select(.outbound == "warp-ipv4")] | length' "${EZ_STATE}")" -eq 0 ]]; then
         route_add_state warp-ipv4 "${EZ_WARP_DEFAULT_RULES}"
     fi
@@ -68,136 +155,4 @@ warp_ipv6_state() {
 
 warp_prefers_ipv6() {
     [[ "$(state_get '.outbounds["warp-ipv4"].preferIPv6')" == "true" && -n "$(state_get '.outbounds["warp-ipv4"].addressV6')" ]]
-}
-
-# ---------- 自动恢复 ----------
-#
-# WARP 有时会在运行中卡住，经过它的网站全部超时，日志里没有错误，重启 Xray 后恢复。
-# 默认关闭（ezx warp recover on 打开）。打开后每 10 分钟经 WARP 访问一次 Cloudflare 的测试页：连续几次不通、而服务器直接访问正常时，重启 Xray。
-# 计数和重启时间保存在 EZ_WARP_STATUS：{fails, restarts: [时间]}
-
-EZ_WARP_STATUS=${EZ_ETC}/warp-status.json
-EZ_WARP_UNIT=/etc/systemd/system/easyxray-warp
-# 检查用的本机入口：只通向 EZ_WARP_TEST_HOST，固定走 WARP
-EZ_WARP_CHECK_PORT=31310
-EZ_WARP_TEST_HOST=www.cloudflare.com
-EZ_WARP_MAX_FAILS=3
-# 24 小时内最多重启几次，WARP 一直不通时不会反复断开连接
-EZ_WARP_MAX_RESTARTS=3
-
-warp_recover_on() { [[ "$(state_get '.outbounds["warp-ipv4"].autoRecover')" == "true" ]]; }
-
-warp_recover_state() {
-    if [[ "$1" == on ]]; then
-        state_update '.outbounds["warp-ipv4"].autoRecover = true'
-    else
-        state_update 'del(.outbounds["warp-ipv4"].autoRecover)'
-    fi
-}
-
-# 检查用的入站，没有打开自动恢复时输出空数组
-warp_check_inbound() {
-    warp_recover_on || { printf '[]'; return 0; }
-    jq -nc --argjson port "${EZ_WARP_CHECK_PORT}" --arg host "${EZ_WARP_TEST_HOST}" \
-        '[{tag: "warp-check", listen: "127.0.0.1", port: $port, protocol: "dokodemo-door", settings: {address: $host, port: 443, network: "tcp"}}]'
-}
-
-# 经 WARP 能不能访问测试页，失败时再试一次。测试时用 EZ_TEST_WARP 指定结果：ok、down（WARP 不通）、offline（服务器也不能上网）
-warp_alive() {
-    no_system && { [[ "${EZ_TEST_WARP:-ok}" == ok ]]; return; }
-    local _
-    for _ in 1 2; do
-        curl -s -m 10 --noproxy '*' --connect-to "::127.0.0.1:${EZ_WARP_CHECK_PORT}" "https://${EZ_WARP_TEST_HOST}/cdn-cgi/trace" 2>/dev/null |
-            grep -qE '^warp=(on|plus)$' && return 0
-    done
-    return 1
-}
-
-# 服务器不经过 WARP 能不能访问同一个网站
-warp_direct_ok() {
-    no_system && { [[ "${EZ_TEST_WARP:-ok}" != offline ]]; return; }
-    curl -s -o /dev/null -f -m 10 --noproxy '*' "https://${EZ_WARP_TEST_HOST}/cdn-cgi/trace"
-}
-
-# 读取状态，没有文件或文件损坏时从头开始
-warp_status() {
-    jq -ce 'select((.fails | type) == "number" and (.restarts | type) == "array")' "${EZ_WARP_STATUS}" 2>/dev/null || printf '{"fails":0,"restarts":[]}'
-}
-
-warp_status_save() {
-    (umask 077 && printf '%s\n' "$1" >"${EZ_WARP_STATUS}.new") && mv -f "${EZ_WARP_STATUS}.new" "${EZ_WARP_STATUS}"
-}
-
-# 24 小时内自动重启过几次
-warp_restarts() { jq --argjson now "$(date +%s)" '[.restarts[] | select(. > $now - 86400)] | length' <<<"$(warp_status)"; }
-
-# 定时任务运行：检查一次，需要时重启 Xray。输出在 journalctl -u easyxray-warp 里
-warp_check() {
-    local status fails
-    warp_recover_on || return 0
-    # Xray 没有运行时不处理，可能是用户自己停止的
-    no_system || systemctl is-active --quiet easyxray || return 0
-    status=$(warp_status)
-    if warp_alive; then
-        [[ "$(jq .fails <<<"${status}")" == 0 ]] || warp_status_save "$(jq -c '.fails = 0' <<<"${status}")"
-        return 0
-    fi
-    warp_direct_ok || { info "WARP 不通，服务器也不能直接访问 ${EZ_WARP_TEST_HOST}，不处理"; return 0; }
-    fails=$(($(jq .fails <<<"${status}") + 1))
-    warp_status_save "$(jq -c --argjson n "${fails}" '.fails = $n' <<<"${status}")"
-    info "WARP 不通，连续 ${fails} 次"
-    ((fails >= EZ_WARP_MAX_FAILS)) || return 0
-    if (($(warp_restarts) >= EZ_WARP_MAX_RESTARTS)); then
-        info "24 小时内已经重启过 ${EZ_WARP_MAX_RESTARTS} 次，暂不重启"
-        return 0
-    fi
-    # 等其他操作完成（例如正在更新）；它们可能已经重启过 Xray，所以再检查一次
-    ez_lock
-    if ! no_system && warp_alive; then
-        warp_status_save "$(jq -c '.fails = 0' <<<"${status}")"
-        return 0
-    fi
-    info "重启 Xray"
-    warp_status_save "$(jq -c --argjson now "$(date +%s)" '.fails = 0 | .restarts = ([.restarts[] | select(. > $now - 86400)] + [$now])' <<<"${status}")"
-    xray_restart || return 1
-    no_system && return 0
-    sleep 3
-    if warp_alive; then ok "WARP 已恢复"; else warn "重启后 WARP 仍然不通"; fi
-}
-
-# 定时任务：打开自动恢复后创建，关闭自动恢复、关闭 WARP 或卸载时删除（off）
-warp_units() {
-    no_system && return 0
-    if [[ "${1:-}" == off ]] || ! warp_recover_on; then
-        rm -f "${EZ_WARP_STATUS}"
-        [[ -f "${EZ_WARP_UNIT}.timer" ]] || return 0
-        systemctl disable --now easyxray-warp.timer >/dev/null 2>&1
-        rm -f "${EZ_WARP_UNIT}".{service,timer}
-        systemctl daemon-reload
-        return 0
-    fi
-    [[ -f "${EZ_WARP_UNIT}.service" ]] && systemctl is-active --quiet easyxray-warp.timer && return 0
-    cat >"${EZ_WARP_UNIT}.service" <<EOF
-[Unit]
-Description=easyxray 检查 WARP
-After=network-online.target
-
-[Service]
-Type=oneshot
-ExecStart=${EZ_HOME}/easyxray warp check
-EOF
-    # 和用户同步（*:0/10）错开
-    cat >"${EZ_WARP_UNIT}.timer" <<EOF
-[Unit]
-Description=每 10 分钟检查 WARP
-
-[Timer]
-OnCalendar=*:5/10
-RandomizedDelaySec=1min
-
-[Install]
-WantedBy=timers.target
-EOF
-    systemctl daemon-reload
-    systemctl enable --now easyxray-warp.timer >/dev/null 2>&1
 }
